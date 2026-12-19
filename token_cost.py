@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
 import urllib.request
@@ -33,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "5.0.1"
+VERSION = "5.4.0"
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
 # 定价页正常约 100 KB；上限用于挡住异常或恶意超大响应，避免一次性读入内存
@@ -182,10 +183,14 @@ def parse_record(d: dict):
         o = int(ru.get("completion_tokens") or 0)
         quota = ru.get("quota") or {}
         model = model or (quota.get("model") if isinstance(quota, dict) else "") or ""
+        credit = ru.get("credit")
         return {
             "prompt": p, "hit": h, "miss": m, "output": o,
             "model": str(model),
             "message_id": pd.get("messageId") or d.get("id"),
+            "credit": (float(credit) if isinstance(credit, (int, float))
+                       and not isinstance(credit, bool) else None),
+            "external": str(pd.get("requestModelId") or "").startswith("custom-local:"),
         }
     msg = d.get("message") or {}
     u = msg.get("usage") if isinstance(msg, dict) else None
@@ -197,6 +202,8 @@ def parse_record(d: dict):
             "prompt": p, "hit": h, "miss": p - h, "output": o,
             "model": str(model),
             "message_id": pd.get("messageId") or d.get("id"),
+            "credit": None,
+            "external": str(pd.get("requestModelId") or "").startswith("custom-local:"),
         }
     return None
 
@@ -209,6 +216,29 @@ def is_peak(ts_ms, holidays: set[str]) -> bool:
     if dt.weekday() >= 5 or dt.date().isoformat() in holidays:
         return False
     return (9 <= dt.hour < 12) or (14 <= dt.hour < 18)
+
+
+def parse_date_bounds(since_text: str, until_text: str) -> tuple[date | None, date | None]:
+    """解析 --since/--until；格式错误或起止颠倒时抛出带说明的 ValueError。"""
+    try:
+        since = date.fromisoformat(since_text) if since_text else None
+    except ValueError:
+        raise ValueError("--since 需为 YYYY-MM-DD 格式") from None
+    try:
+        until = date.fromisoformat(until_text) if until_text else None
+    except ValueError:
+        raise ValueError("--until 需为 YYYY-MM-DD 格式") from None
+    if since and until and since > until:
+        raise ValueError("--since 不能晚于 --until")
+    return since, until
+
+
+def fmt_credit(stat: dict) -> str:
+    """表格里的积分：没有积分记录的会话显示为短横线。"""
+    if not stat.get("credit_records"):
+        return "—"
+    value = f"{stat['credit']:,.1f}"
+    return value + "*" if stat.get("no_credit_records") else value
 
 
 def fmt_num(n: int) -> str:
@@ -243,10 +273,47 @@ def clip(s: str, width: int) -> str:
 def new_stat(sid: str) -> dict:
     return {
         "sid": sid, "title": "", "status": "", "models": Counter(),
-        "requests": 0, "prompt": 0, "hit": 0, "miss": 0, "output": 0,
-        "total": 0, "cost": 0.0, "peak_requests": 0, "offpeak_requests": 0,
+        "all_models": Counter(), "model_tokens": Counter(),
+        "requests": 0, "all_requests": 0,
+        "prompt": 0, "hit": 0, "miss": 0, "output": 0,
+        "total": 0, "all_tokens": 0, "cost": 0.0,
+        "cost_wb": 0.0, "tokens_wb": 0,
+        "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
+        "peak_requests": 0, "offpeak_requests": 0,
         "first_ts": None, "last_ts": None,
+        "subagents": 0, "sub_requests": 0, "sub_tokens": 0, "sub_cost": 0.0,
     }
+
+
+SUMMARY_RE = re.compile(r'summary="([^"]+)"')
+
+
+def _texts_of(value) -> list[str]:
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, list):
+        for c in value:
+            if isinstance(c, dict) and isinstance(c.get("text"), str):
+                out.append(c["text"])
+            elif isinstance(c, str):
+                out.append(c)
+    return out
+
+
+def subagent_label(d: dict) -> str:
+    """从子 agent 首条团队消息里取成员名（如 grid / prism）。"""
+    texts = _texts_of(d.get("content"))
+    msg = d.get("message")
+    if isinstance(msg, dict):
+        texts += _texts_of(msg.get("content"))
+    m = SUMMARY_RE.search("\n".join(texts))
+    if not m:
+        return ""
+    s = m.group(1).strip()
+    if " for " in s:
+        s = s.rsplit(" for ", 1)[1]
+    return s[:24]
 
 
 @dataclass
@@ -267,6 +334,14 @@ class Snapshot:
     today: str = ""
     hourly_total: dict = field(default_factory=dict)
     hourly_by_session: dict = field(default_factory=dict)
+    # 父会话 sid -> 该会话拉起的子 agent 列表（团队成员）
+    subagents: dict = field(default_factory=dict)
+    # sid -> 子 agent id -> 日期 -> 当日用量，用于按任意日期范围准确聚合子 agent
+    sub_daily: dict = field(default_factory=dict)
+    sub_files: int = 0
+    # 含未计费模型的按日/按小时留档：sid -> day/hour -> {requests, tokens, models}
+    all_daily_by_session: dict = field(default_factory=dict)
+    all_hourly_by_session: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -288,37 +363,276 @@ class Context:
 def new_daily() -> dict:
     """按日期/小时聚合的桶。"""
     return {"requests": 0, "prompt": 0, "hit": 0, "miss": 0, "output": 0,
-            "total": 0, "cost": 0.0, "peak": 0, "offpeak": 0}
+            "total": 0, "cost": 0.0, "cost_wb": 0.0, "tokens_wb": 0,
+            "peak": 0, "offpeak": 0,
+            "credit": 0.0, "credit_recs": 0, "no_credit": 0}
 
 
-def bucket_add(bucket: dict, rec: dict, cost: float, peak: bool) -> None:
+def new_sub_day() -> dict:
+    """子 agent 的单日桶：同时保留计费口径与全部模型/积分留档。"""
+    return {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
+            "cost": 0.0, "cost_wb": 0.0, "tokens_wb": 0,
+            "peak": 0, "offpeak": 0,
+            "credit": 0.0, "credit_recs": 0, "no_credit": 0,
+            "models": {}, "all_models": {}, "model_tokens": {}}
+
+
+def bucket_add(bucket: dict, rec: tuple, cost: float, peak: bool,
+               cost_wb: float | None = None) -> None:
     bucket["requests"] += 1
-    bucket["prompt"] += rec["prompt"]
-    bucket["hit"] += rec["hit"]
-    bucket["miss"] += rec["miss"]
-    bucket["output"] += rec["output"]
-    bucket["total"] += rec["prompt"] + rec["output"]
+    bucket["prompt"] += rec[1]
+    bucket["hit"] += rec[2]
+    bucket["miss"] += rec[3]
+    bucket["output"] += rec[4]
+    bucket["total"] += rec[1] + rec[4]
     bucket["cost"] += cost
+    bucket["cost_wb"] += cost if cost_wb is None else cost_wb
     if peak:
         bucket["peak"] += 1
     else:
         bucket["offpeak"] += 1
 
 
+@dataclass
+class FileScan:
+    """单个 jsonl 的解析结果缓存。
+
+    子 agent 的 transcript 让数据量翻倍，每 3 秒全量重解析会把界面拖死；
+    这里按 (mtime_ns, size) 做文件级缓存，只重读有变化的文件，
+    再在内存里做计费聚合（几千条记录，毫秒级）。
+    """
+    sig: tuple
+    records: list
+    title: str
+    label: str
+
+
+_FILE_CACHE: dict[str, FileScan] = {}
+# 扫描线程与 GUI 导出线程会并发调用 collect()，缓存字典的读写与清理必须串行
+_FILE_CACHE_LOCK = threading.RLock()
+
+
+def read_file_cached(path: Path, capture_label: bool = False) -> FileScan:
+    try:
+        st = path.stat()
+    except OSError:
+        return FileScan(("missing",), [], "", "")
+    key = f"{path}|label" if capture_label else str(path)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _FILE_CACHE_LOCK:
+        cached = _FILE_CACHE.get(key)
+    if cached and cached.sig == sig:
+        return cached
+    records: list[tuple] = []
+    title = ""
+    label = ""
+    try:
+        fh = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        fs = FileScan(("error",), [], "", "")
+        with _FILE_CACHE_LOCK:
+            _FILE_CACHE[key] = fs
+        return fs
+    with fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if capture_label and not label and d.get("role") == "user":
+                label = subagent_label(d)
+            if not title and d.get("type") == "ai-title":
+                t = d.get("content") or d.get("title") or ""
+                if isinstance(t, str) and t.strip():
+                    title = t.strip()
+            rec = parse_record(d)
+            if rec is None:
+                continue
+            ts = d.get("timestamp")
+            records.append((rec["model"] or "unknown", rec["prompt"], rec["hit"],
+                            rec["miss"], rec["output"],
+                            ts if isinstance(ts, int) else None,
+                            rec["message_id"], rec["credit"], rec["external"]))
+    fs = FileScan(sig, records, title, label)
+    with _FILE_CACHE_LOCK:
+        _FILE_CACHE[key] = fs
+    return fs
+
+
 def collect(ctx: Context) -> Snapshot:
-    """扫描全部会话并返回一次快照；可反复调用。"""
+    """扫描全部会话（含子 agent）并返回一次快照；可反复调用。"""
     args = ctx.args
     started = time.perf_counter()
     stats: dict[str, dict] = {}
     excluded: dict[str, dict] = {}
+    subagents: dict[str, list] = {}
     files = sorted((ctx.root / "projects").glob("*/*.jsonl"))
+    sub_map: dict[str, list[Path]] = {}
+    for _p in files:
+        _subs = sorted((_p.parent / _p.stem / "subagents").glob("*.jsonl"))
+        if _subs:
+            sub_map[_p.stem] = _subs
     read_errors = 0
     usage_records = 0
+    sub_files = sum(len(v) for v in sub_map.values())
     daily_total: dict[str, dict] = {}
     daily_by_session: dict[str, dict] = {}
     hourly_total: dict[int, dict] = {}
     hourly_by_session: dict[str, dict] = {}
+    all_daily: dict[str, dict] = {}
+    all_hourly: dict[str, dict] = {}
+    sub_daily: dict[str, dict] = {}
     today = datetime.now(CN_TZ).date().isoformat()
+    scanned: set[str] = set()
+
+    def apply(records, targets, sid: str, seen: set,
+              sub_days: dict | None = None) -> None:
+        nonlocal usage_records
+        for model_raw, p_tok, hit, miss, out_tok, ts, mid, credit, external in records:
+            if mid and mid in seen:
+                continue
+            if ts is not None:
+                dt = datetime.fromtimestamp(ts / 1000, CN_TZ)
+                day = dt.date().isoformat()
+                hour = dt.hour
+            else:
+                day = None
+                hour = None
+            if ctx.since or ctx.until:
+                if day is None:
+                    continue
+                d0 = date.fromisoformat(day)
+                if ctx.since and d0 < ctx.since:
+                    continue
+                if ctx.until and d0 > ctx.until:
+                    continue
+            # 区间内的记录才占用 messageId，避免区间外记录挤掉区间内同 id 的用量
+            if mid:
+                seen.add(mid)
+            usage_records += 1
+            model = model_raw.lower()
+            tokens = p_tok + out_tok
+            if day:
+                slot = all_daily.setdefault(sid, {}).setdefault(
+                    day, {"requests": 0, "tokens": 0, "models": {},
+                          "credit": 0.0, "credit_recs": 0, "no_credit": 0})
+                slot["requests"] += 1
+                slot["tokens"] += tokens
+                if credit is None:
+                    slot["no_credit"] += 1
+                else:
+                    slot["credit"] += credit
+                    slot["credit_recs"] += 1
+                mv = slot["models"].setdefault(model_raw, [0, 0])
+                mv[0] += 1
+                mv[1] += tokens
+                # 全局日/小时桶：积分含所有模型（平台实际扣减），与计费列口径不同
+                gb = daily_total.setdefault(day, new_daily())
+                if not external:
+                    gb["tokens_wb"] += tokens
+                if credit is None:
+                    gb["no_credit"] += 1
+                else:
+                    gb["credit"] += credit
+                    gb["credit_recs"] += 1
+                if day == today and hour is not None:
+                    hslot = all_hourly.setdefault(sid, {}).setdefault(
+                        hour, {"requests": 0, "tokens": 0, "models": {},
+                               "credit": 0.0, "credit_recs": 0, "no_credit": 0})
+                    hslot["requests"] += 1
+                    hslot["tokens"] += tokens
+                    if credit is None:
+                        hslot["no_credit"] += 1
+                    else:
+                        hslot["credit"] += credit
+                        hslot["credit_recs"] += 1
+                    hm = hslot["models"].setdefault(model_raw, [0, 0])
+                    hm[0] += 1
+                    hm[1] += tokens
+                    hb = hourly_total.setdefault(hour, new_daily())
+                    if not external:
+                        hb["tokens_wb"] += tokens
+                    if credit is None:
+                        hb["no_credit"] += 1
+                    else:
+                        hb["credit"] += credit
+                        hb["credit_recs"] += 1
+            sd = None
+            if sub_days is not None and day:
+                sd = sub_days.setdefault(day, new_sub_day())
+                sd["all_requests"] += 1
+                sd["all_tokens"] += tokens
+                sd["all_models"][model_raw] = sd["all_models"].get(model_raw, 0) + 1
+                sd["model_tokens"][model_raw] = sd["model_tokens"].get(model_raw, 0) + tokens
+                if not external:
+                    sd["tokens_wb"] += tokens
+                if credit is None:
+                    sd["no_credit"] += 1
+                else:
+                    sd["credit"] += credit
+                    sd["credit_recs"] += 1
+            for st in targets:
+                st["all_requests"] += 1
+                st["all_tokens"] += tokens
+                st["all_models"][model_raw] += 1
+                st["model_tokens"][model_raw] += tokens
+                if not external:
+                    st["tokens_wb"] += tokens
+                if credit is None:
+                    st["no_credit_records"] += 1
+                else:
+                    st["credit"] += credit
+                    st["credit_records"] += 1
+            allowed = model in FLASH_MODELS or (
+                args.include_pro and model in ROUTED_PRO_MODELS
+            ) or args.all_models
+            if not allowed:
+                bucket = excluded.setdefault(sid, {}).setdefault(model_raw, Counter())
+                bucket["requests"] += 1
+                bucket["tokens"] += tokens
+                continue
+            rec = (model_raw, p_tok, hit, miss, out_tok, ts, mid)
+            if args.peak == "all":
+                rate, peak = ctx.prices["peak"], True
+            elif args.peak == "off":
+                rate, peak = ctx.prices["offpeak"], False
+            else:
+                peak = is_peak(ts, ctx.holidays)
+                rate = ctx.prices["peak"] if peak else ctx.prices["offpeak"]
+            cost = (hit / 1e6 * rate[0] + miss / 1e6 * rate[1] + out_tok / 1e6 * rate[2])
+            for st in targets:
+                st["requests"] += 1
+                st["models"][model_raw] += 1
+                st["prompt"] += p_tok
+                st["hit"] += hit
+                st["miss"] += miss
+                st["output"] += out_tok
+                st["total"] += tokens
+                st["cost"] += cost
+                if not external:
+                    st["cost_wb"] += cost
+                st["peak_requests" if peak else "offpeak_requests"] += 1
+                if ts is not None:
+                    st["first_ts"] = ts if st["first_ts"] is None else min(st["first_ts"], ts)
+                    st["last_ts"] = ts if st["last_ts"] is None else max(st["last_ts"], ts)
+            if sd is not None:
+                sd["requests"] += 1
+                sd["models"][model_raw] = sd["models"].get(model_raw, 0) + 1
+                sd["total"] += tokens
+                sd["cost"] += cost
+                if not external:
+                    sd["cost_wb"] += cost
+                sd["peak" if peak else "offpeak"] += 1
+            if day:
+                bucket_add(daily_total.setdefault(day, new_daily()), rec, cost, peak,
+                           cost if not external else 0.0)
+                bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
+                    day, new_daily()), rec, cost, peak, cost if not external else 0.0)
+                if day == today and hour is not None:
+                    bucket_add(hourly_total.setdefault(hour, new_daily()), rec, cost, peak,
+                               cost if not external else 0.0)
+                    bucket_add(hourly_by_session.setdefault(sid, {}).setdefault(
+                        hour, new_daily()), rec, cost, peak, cost if not external else 0.0)
 
     for path in files:
         sid = path.stem
@@ -330,105 +644,69 @@ def collect(ctx: Context) -> Snapshot:
         st = new_stat(sid)
         st["title"] = title
         st["status"] = ctx.meta.get(sid, {}).get("status", "")
-        seen_ids: set[str] = set()
-        try:
-            fh = path.open(encoding="utf-8", errors="replace")
-        except OSError:
+        seen: set[str] = set()
+
+        fs = read_file_cached(path)
+        if fs.sig[0] in ("missing", "error"):
             read_errors += 1
             continue
-        with fh:
-            for line in fh:
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                if not title or title == path.parent.name:
-                    if d.get("type") == "ai-title":
-                        t = d.get("content") or d.get("title") or ""
-                        if isinstance(t, str) and t.strip():
-                            title = st["title"] = t.strip()
-                rec = parse_record(d)
-                if rec is None:
-                    continue
-                usage_records += 1
-                mid = rec["message_id"]
-                if mid and mid in seen_ids:
-                    continue
-                if mid:
-                    seen_ids.add(mid)
-                ts = d.get("timestamp")
-                hour = None
-                if isinstance(ts, int):
-                    dt = datetime.fromtimestamp(ts / 1000, CN_TZ)
-                    day = dt.date().isoformat()
-                    hour = dt.hour
-                else:
-                    day = None
-                if ctx.since or ctx.until:
-                    if day is None:
-                        continue
-                    d0 = date.fromisoformat(day)
-                    if ctx.since and d0 < ctx.since:
-                        continue
-                    if ctx.until and d0 > ctx.until:
-                        continue
-                model = rec["model"].lower()
-                allowed = model in FLASH_MODELS or (
-                    args.include_pro and model in ROUTED_PRO_MODELS
-                ) or args.all_models
-                if not allowed:
-                    bucket = excluded.setdefault(sid, {}).setdefault(
-                        rec["model"] or "unknown", Counter()
-                    )
-                    bucket["requests"] += 1
-                    bucket["tokens"] += rec["prompt"] + rec["output"]
-                    continue
-                if args.peak == "all":
-                    rate, peak = ctx.prices["peak"], True
-                elif args.peak == "off":
-                    rate, peak = ctx.prices["offpeak"], False
-                else:
-                    peak = is_peak(ts, ctx.holidays)
-                    rate = ctx.prices["peak"] if peak else ctx.prices["offpeak"]
-                cost = (
-                    rec["hit"] / 1e6 * rate[0]
-                    + rec["miss"] / 1e6 * rate[1]
-                    + rec["output"] / 1e6 * rate[2]
-                )
-                st["requests"] += 1
-                st["models"][rec["model"] or "unknown"] += 1
-                st["prompt"] += rec["prompt"]
-                st["hit"] += rec["hit"]
-                st["miss"] += rec["miss"]
-                st["output"] += rec["output"]
-                st["total"] += rec["prompt"] + rec["output"]
-                st["cost"] += cost
-                st["peak_requests" if peak else "offpeak_requests"] += 1
-                if day:
-                    bucket_add(daily_total.setdefault(day, new_daily()),
-                               rec, cost, peak)
-                    bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
-                        day, new_daily()), rec, cost, peak)
-                    if day == today and hour is not None:
-                        bucket_add(hourly_total.setdefault(hour, new_daily()),
-                                   rec, cost, peak)
-                        bucket_add(hourly_by_session.setdefault(sid, {}).setdefault(
-                            hour, new_daily()), rec, cost, peak)
-                if isinstance(ts, int):
-                    st["first_ts"] = ts if st["first_ts"] is None else min(st["first_ts"], ts)
-                    st["last_ts"] = ts if st["last_ts"] is None else max(st["last_ts"], ts)
+        if fs.title and (not st["title"] or st["title"] == path.parent.name):
+            st["title"] = fs.title
+        scanned.add(str(path))
+        apply(fs.records, [st], sid, seen)
+
+        # 该会话自己拉起的子 agent（团队成员）
+        subs = []
+        for sp in sub_map.get(sid, []):
+            sf = read_file_cached(sp, capture_label=True)
+            if sf.sig[0] in ("missing", "error"):
+                read_errors += 1
+                continue
+            scanned.add(str(sp))
+            sub = new_stat(sp.stem)
+            sub["title"] = sf.label or sf.title or sp.stem.replace("agent-", "")[:8]
+            sub_days: dict[str, dict] = {}
+            apply(sf.records, [st, sub], sid, seen, sub_days=sub_days)
+            if sub["all_requests"]:
+                subs.append(sub)
+                if sub_days:
+                    sub_daily.setdefault(sid, {})[sp.stem] = sub_days
+        if subs:
+            seen_titles: dict[str, int] = {}
+            for sub in subs:
+                t = sub["title"]
+                seen_titles[t] = seen_titles.get(t, 0) + 1
+                if seen_titles[t] > 1:
+                    sub["title"] = f"{t} #{seen_titles[t]}"
+            st["subagents"] = len(subs)
+            st["sub_requests"] = sum(x["requests"] for x in subs)
+            st["sub_tokens"] = sum(x["total"] for x in subs)
+            st["sub_cost"] = sum(x["cost"] for x in subs)
+            subagents[sid] = subs
+
         if args.title and args.title not in st["title"]:
             excluded.pop(sid, None)
             continue
-        if st["requests"]:
+        if st["all_requests"]:
             stats[sid] = st
+
+    # 只保留本轮实际扫描到的文件，避免缓存无限增长
+    with _FILE_CACHE_LOCK:
+        for k in [k for k in _FILE_CACHE if k not in scanned]:
+            _FILE_CACHE.pop(k, None)
 
     rows = sorted(stats.values(), key=lambda s: s["cost"], reverse=True)
     total = new_stat("TOTAL")
     for s in rows:
         for k in ("requests", "prompt", "hit", "miss", "output", "total",
-                  "cost", "peak_requests", "offpeak_requests"):
+                  "cost", "peak_requests", "offpeak_requests",
+                  "all_requests", "all_tokens", "subagents", "sub_requests",
+                  "sub_tokens", "sub_cost", "credit", "credit_records",
+                  "no_credit_records", "cost_wb", "tokens_wb"):
             total[k] += s[k]
+        total["models"].update(s["models"])
+        total["all_models"].update(s["all_models"])
+        total["model_tokens"].update(s["model_tokens"])
     hit_rate = 100 * total["hit"] / total["prompt"] if total["prompt"] else 0.0
     return Snapshot(
         rows=rows, total=total, excluded=excluded, files=len(files),
@@ -437,6 +715,8 @@ def collect(ctx: Context) -> Snapshot:
         scanned_at=time.time(), hit_rate=hit_rate,
         daily_total=daily_total, daily_by_session=daily_by_session,
         today=today, hourly_total=hourly_total, hourly_by_session=hourly_by_session,
+        subagents=subagents, sub_daily=sub_daily, sub_files=sub_files,
+        all_daily_by_session=all_daily, all_hourly_by_session=all_hourly,
     )
 
 
@@ -460,15 +740,30 @@ def compute_delta(prev: Snapshot, cur: Snapshot) -> dict:
     }
 
 
+def other_models(stat: dict) -> list[str]:
+    """会话里出现过的非 Flash 模型名（仅用于标注）。"""
+    return [m for m in stat.get("all_models", {}) if m.lower() not in FLASH_MODELS]
+
+
+def unbilled_models(stat: dict, args) -> list[str]:
+    """当前计价口径下不折算费用的模型；--all-models 时为空。"""
+    if getattr(args, "all_models", False):
+        return []
+    billed = FLASH_MODELS | (ROUTED_PRO_MODELS if getattr(args, "include_pro", False) else set())
+    return [m for m in stat.get("all_models", {}) if m.lower() not in billed]
+
+
 def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
                  watch: dict | None = None) -> str:
     args = ctx.args
     total, rows = snap.total, snap.rows
-    lines = ["=" * 96,
+    W = 105
+    lines = ["=" * W,
              f" WorkBuddy Token 费用统计  v{VERSION}" + ("   [实时刷新]" if watch else ""),
-             "=" * 96,
+             "=" * W,
              f" 数据目录 : {ctx.root}",
-             f" 会话文件 : {snap.files} 个 jsonl / {snap.usage_records:,} 条用量记录，"
+             f" 会话文件 : {snap.files} 个 jsonl + {snap.sub_files} 个子 agent / "
+             f"{snap.usage_records:,} 条用量记录，"
              f"纳入计费 {len(rows)} 个会话 / {total['requests']:,} 次请求",
              " 计价模型 : " + (
                  "全部模型（非 Flash 按 Flash 价估算）" if args.all_models
@@ -480,6 +775,10 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
         f" 官网单价 : 元/百万 tokens  命中 {p_off[0]:g}/{p_pk[0]:g}  "
         f"未命中 {p_off[1]:g}/{p_pk[1]:g}  输出 {p_off[2]:g}/{p_pk[2]:g}（闲时/高峰）"
     )
+    if ctx.since or ctx.until:
+        span_from = ctx.since.isoformat() if ctx.since else "最早"
+        span_to = ctx.until.isoformat() if ctx.until else "最新"
+        lines.append(f" 统计区间 : {span_from} 至 {span_to}（含首尾，北京时间自然日）")
     if ctx.meta_note:
         lines.append(f" 提示     : {ctx.meta_note}")
     if args.exclude_current and ctx.active_ids:
@@ -488,34 +787,40 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
         lines.append(f" 活跃窗口 : {len(ctx.active_ids)} 个已纳入统计（--exclude-current 可排除）")
     if args.peak == "auto" and not ctx.holidays:
         lines.append(" 提示     : 法定节假日未指定，按普通工作日处理；可用 --holidays 补充日期")
-    lines.append("-" * 96)
+    lines.append("-" * W)
 
     if args.list:
         for i, s in enumerate(rows, 1):
-            lines.append(
-                f" {i:>3}. {s['title']}  [{s['models'].most_common(1)[0][0]}]  {s['requests']} 次请求"
-            )
+            top = s["models"].most_common(1)
+            label = top[0][0] if top else "未计费"
+            req = f"{s['requests']} 次请求"
+            if not s["requests"] and s.get("all_requests"):
+                req = f"0 次计费 / {s['all_requests']} 次未计费"
+            lines.append(f" {i:>3}. {s['title']}  [{label}]  {req}")
     else:
         lines.append(
             f" {'#':>3}  {pad('会话标题', 28)}  {pad('请求', 7)}{pad('输入', 11)}"
-            f"{pad('命中率', 10)}{pad('输出', 10)}{pad('总Token', 12)}{'费用(元)':>10}"
+            f"{pad('命中率', 10)}{pad('输出', 10)}{pad('总Token', 12)}"
+            f"{pad('积分', 9)}{pad('费用(元)', 10)}"
         )
-        lines.append("-" * 96)
+        lines.append("-" * W)
         shown = rows if args.top == 0 else rows[: args.top]
         for i, s in enumerate(shown, 1):
             r = 100 * s["hit"] / s["prompt"] if s["prompt"] else 0.0
+            mark = "!" if unbilled_models(s, args) else " "
             lines.append(
-                f" {i:>3}  {pad(clip(s['title'], 28), 28)}  "
+                f"{mark}{i:>3}  {pad(clip(s['title'], 28), 28)}  "
                 f"{pad(str(s['requests']), 7)}"
                 f"{pad(fmt_num(s['prompt']), 11)}"
                 f"{pad(f'{r:.2f}%', 10)}"
                 f"{pad(fmt_num(s['output']), 10)}"
                 f"{pad(fmt_num(s['total']), 12)}"
+                f"{pad(fmt_credit(s), 9)}"
                 f"{s['cost']:>10.4f}"
             )
         if args.top > 0 and len(rows) > args.top:
             lines.append(f"      ... 另有 {len(rows) - args.top} 个会话未显示（--top 0 查看全部）")
-        lines.append("-" * 96)
+        lines.append("-" * W)
         lines.append(
             f" 合计     : 输入 {total['prompt']:,}（命中 {total['hit']:,} / 未命中 {total['miss']:,}）"
             f"  输出 {total['output']:,}  总计 {total['total']:,} tokens"
@@ -524,24 +829,50 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
         lines.append(f" 峰/闲请求数   : {total['peak_requests']} / {total['offpeak_requests']}")
         lines.append(f" 折算费用合计 : {total['cost']:.4f} 元"
                      + ("（含非 Flash 模型估算）" if args.all_models else ""))
+        gap = total["cost"] - total["cost_wb"]
+        if gap > 0.005:
+            lines.append(f" 其中平台调用 : {total['cost_wb']:.4f} 元（与积分对应；"
+                         f"另 {gap:.4f} 元来自自付 API 的 custom-local 调用）")
+        if total["credit_records"]:
+            tail = f"（含全部模型的实际扣减，{total['no_credit_records']} 条无积分记录未计入）" \
+                if total["no_credit_records"] else "（含全部模型的实际扣减）"
+            lines.append(f" 积分合计     : {total['credit']:,.2f} 积分{tail}")
+        if total["subagents"]:
+            lines.append(
+                f" 子 agent : {sum(1 for s in rows if s['subagents'])} 个会话共 "
+                f"{total['subagents']} 个子 agent · 计入 {total['sub_requests']:,} 次请求 / "
+                f"{fmt_num(total['sub_tokens'])} tokens / {total['sub_cost']:.4f} 元"
+            )
         agg: dict[str, dict] = {}
-        for models in snap.excluded.values():
-            for model, c in models.items():
+        for s in rows:
+            for model, n in s["all_models"].items():
+                if model.lower() in FLASH_MODELS:
+                    continue
+                if args.include_pro and model.lower() in ROUTED_PRO_MODELS:
+                    continue
                 a = agg.setdefault(model, {"requests": 0, "tokens": 0})
-                a["requests"] += c["requests"]
-                a["tokens"] += c["tokens"]
+                a["requests"] += n
+                a["tokens"] += s["model_tokens"][model]
         if agg:
             parts = ", ".join(
-                f"{k}: {v['requests']}次/{v['tokens']:,}tokens"
+                f"{k} {v['requests']}次/{fmt_num(v['tokens'])}"
                 for k, v in sorted(agg.items(), key=lambda x: -x[1]["tokens"])
             )
-            lines.append(f" 已排除模型   : {parts}")
+            tag = "已按 Flash 价估算" if args.all_models else "仅标注，未计费"
+            lines.append(f" 其他模型   : {parts}（{tag}）")
+        if any(unbilled_models(s, args) for s in rows):
+            if args.all_models:
+                lines.append(" ! 标记的会话使用过非 Flash 模型，已按 Flash 价估算（非真实成本）")
+            else:
+                lines.append(" ! 标记的会话使用过未定价模型，tokens 已统计、费用未计入")
+        if any(s.get("no_credit_records") for s in rows):
+            lines.append(" * 积分列带星号的会话有记录缺少 credit 字段，这部分未计入积分合计")
     if snap.read_errors:
         lines.append(f" 警告     : {snap.read_errors} 个文件无法读取")
 
     if watch:
         ts = datetime.fromtimestamp(snap.scanned_at, CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        lines.append("-" * 96)
+        lines.append("-" * W)
         lines.append(
             f" 实时模式  : 每 {watch['interval']:g}s 刷新 | 第 {watch['round']} 次 | "
             f"{ts} | 扫描 {snap.elapsed:.2f}s | 价格更新于 "
@@ -561,7 +892,7 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
                 lines.append("    · 无变化")
         if watch.get("exports"):
             lines.append(f" 导出同步  : {watch['exports']}")
-    lines.append("=" * 96)
+    lines.append("=" * W)
     return "\n".join(lines) + "\n"
 
 
@@ -576,7 +907,10 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
                 w.writerow(["session_id", "title", "status", "model", "requests",
                             "prompt_tokens", "cache_hit_tokens", "cache_miss_tokens",
                             "output_tokens", "total_tokens", "hit_rate_pct",
-                            "peak_requests", "offpeak_requests", "cost_cny"])
+                            "peak_requests", "offpeak_requests", "cost_cny", "cost_wb_cny",
+                            "sub_agents", "sub_requests", "sub_tokens", "sub_cost_cny",
+                            "other_models", "credits", "credit_records",
+                            "no_credit_records"])
                 for s in rows:
                     w.writerow([s["sid"], s["title"], s["status"],
                                 ",".join(m for m, _ in s["models"].most_common()),
@@ -584,7 +918,13 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
                                 s["output"], s["total"],
                                 f"{100 * s['hit'] / s['prompt']:.4f}" if s["prompt"] else "",
                                 s["peak_requests"], s["offpeak_requests"],
-                                f"{s['cost']:.6f}"])
+                                f"{s['cost']:.6f}", f"{s['cost_wb']:.6f}",
+                                s["subagents"], s["sub_requests"], s["sub_tokens"],
+                                f"{s['sub_cost']:.6f}",
+                                ";".join(f"{m}:{n}" for m, n in s["all_models"].items()
+                                         if m.lower() not in FLASH_MODELS),
+                                f"{s['credit']:.4f}" if s["credit_records"] else "",
+                                s["credit_records"], s["no_credit_records"]])
             msgs.append(f"CSV -> {Path(args.csv).resolve()}")
         except OSError as exc:
             msgs.append(f"[错误] CSV 导出失败: {exc}")
@@ -593,15 +933,33 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
             "version": VERSION, "root": str(ctx.root), "price_source": ctx.price_source,
             "prices_cny_per_million": ctx.prices, "peak_mode": args.peak,
             "model_scope": "all" if args.all_models else "deepseek-flash",
+            "since": ctx.since.isoformat() if ctx.since else None,
+            "until": ctx.until.isoformat() if ctx.until else None,
             "scanned_at": snap.scanned_at,
-            "total": {k: v for k, v in total.items() if k not in ("title", "models", "sid")},
+            "total": {**{k: v for k, v in total.items()
+                         if k not in ("title", "models", "sid", "all_models", "model_tokens")},
+                      "all_models": dict(total["all_models"]),
+                      "model_tokens": dict(total["model_tokens"])},
             "total_hit_rate_pct": round(snap.hit_rate, 4),
             "daily": snap.daily_total,
             "today": snap.today,
             "hourly_today": snap.hourly_total,
             "sessions": [
-                {**{k: v for k, v in s.items() if k != "models"},
-                 "models": dict(s["models"])}
+                {**{k: v for k, v in s.items()
+                    if k not in ("models", "all_models", "model_tokens")},
+                 "models": dict(s["models"]),
+                 "all_models": dict(s["all_models"]),
+                 "model_tokens": dict(s["model_tokens"]),
+                 "subagents_detail": [
+                     {"id": a["sid"], "name": a["title"],
+                      "requests": a["requests"], "tokens": a["total"],
+                      "cost_cny": round(a["cost"], 6),
+                      "credits": round(a["credit"], 4),
+                      "credit_records": a["credit_records"],
+                      "no_credit_records": a["no_credit_records"],
+                      "models": dict(a["models"])}
+                     for a in snap.subagents.get(s["sid"], [])
+                 ]}
                 for s in rows
             ],
         }
@@ -724,10 +1082,9 @@ def main() -> int:
         print("[错误] --watch / --count 不能为负数")
         return 2
     try:
-        since = date.fromisoformat(args.since) if args.since else None
-        until = date.fromisoformat(args.until) if args.until else None
-    except ValueError:
-        print("[错误] --since / --until 需为 YYYY-MM-DD 格式")
+        since, until = parse_date_bounds(args.since, args.until)
+    except ValueError as exc:
+        print(f"[错误] {exc}")
         return 2
 
     if args.offline:

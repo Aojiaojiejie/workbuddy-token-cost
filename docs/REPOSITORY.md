@@ -18,11 +18,11 @@
 | 包管理 | `pyproject.toml`、`requirements.txt`、`requirements-dev.txt` | 运行/开发依赖 |
 | 安装器 | `installer/install.ps1`、`uninstall.ps1`、`*.cmd` | 按用户安装与卸载 |
 | 工具脚本 | `scripts/make_icon.py`、`icon_concepts.py`、`make_demo_data.py`、`run-dev.cmd` | 图标、合成数据、开发启动 |
-| 测试 | `tests/test_core.py`、`tests/test_gui_assets.py` | 数据层与资源路径 |
+| 测试 | `tests/test_core.py`、`tests/test_date_range.py`、`tests/test_gui_assets.py` | 数据层、日期范围界面与资源路径 |
 | 文档 | `README.md`、`CONTRIBUTING.md`、`SECURITY.md`、`CHANGELOG.md`、`docs/**` | 使用、贡献、安全、审计 |
 | 许可证 | `LICENSE` | MIT |
 | 资产 | `assets/app_icon.ico`、`app_icon_preview.png`、`icon_preview_sizes.png` | 体积小、构建必需 |
-| 文档截图 | `docs/images/dashboard.png`、`task-detail.png` | **合成数据**截图 |
+| 文档截图 | `docs/images/dashboard.png`、`task-detail.png`、`dashboard-custom-range.png`、`date-range-picker.png` | **合成数据**截图 |
 | CI/CD | `.github/workflows/ci.yml`、`release.yml` | 测试与发布 |
 | 仓库配置 | `.gitignore`、`.gitattributes` | 忽略规则与换行规范 |
 
@@ -38,6 +38,7 @@
 | `.venv/`、`venv/` | 虚拟环境 | 平台相关 |
 | `.pytest_cache/`、`.ruff_cache/`、`.mypy_cache/` | 工具缓存 | 可重建 |
 | `demo-data/` | 合成测试数据 | 可由 `scripts/make_demo_data.py` 重建 |
+| `SNAPSHOT_INFO.txt`、`SHA256SUMS.txt`、`docs/交付报告_*.html` | 本地快照/交付元数据 | 记录本机盘符路径与交付说明，不属于项目源码 |
 | `token_cost_*.csv`、`token_cost_*.json`、`exports/` | 应用导出 | 可能含真实会话标题 |
 | `*.log`、`*.tmp` | 日志/临时文件 | 运行时产物 |
 | `.env`、`.env.*`、`*.pem`、`*.key` | 凭据 | 永不入库 |

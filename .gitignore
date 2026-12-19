@@ -35,6 +35,13 @@ token_cost_*.json
 exports/
 demo-data/
 
+# ---- Local snapshot / delivery artifacts ----
+# Snapshot folders record local drive paths and per-delivery notes; the repo
+# keeps neither. dist/SHA256SUMS.txt is produced by build.ps1 and stays ignored.
+/SNAPSHOT_INFO.txt
+/SHA256SUMS.txt
+/docs/交付报告_*.html
+
 # ---- Logs / temp ----
 *.log
 *.tmp

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+import sys
+from datetime import date, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -17,21 +18,20 @@ def ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
 
 
 def usage(ts_ms: int, mid: str, model: str = "deepseek-v4.1-flash",
-          prompt: int = 1000, hit: int = 800, out: int = 100) -> dict:
-    return {
-        "timestamp": ts_ms,
-        "id": mid,
-        "providerData": {
-            "model": model,
-            "messageId": mid,
-            "rawUsage": {
-                "prompt_tokens": prompt,
-                "prompt_cache_hit_tokens": hit,
-                "prompt_cache_miss_tokens": prompt - hit,
-                "completion_tokens": out,
-            },
-        },
+          prompt: int = 1000, hit: int = 800, out: int = 100,
+          credit=None, request_model_id: str = "") -> dict:
+    raw = {
+        "prompt_tokens": prompt,
+        "prompt_cache_hit_tokens": hit,
+        "prompt_cache_miss_tokens": prompt - hit,
+        "completion_tokens": out,
     }
+    if credit is not None:
+        raw["credit"] = credit
+    pd = {"model": model, "messageId": mid, "rawUsage": raw}
+    if request_model_id:
+        pd["requestModelId"] = request_model_id
+    return {"timestamp": ts_ms, "id": mid, "providerData": pd}
 
 
 def write_session(root, sid: str, records: list[dict], project: str = "proj"):
@@ -71,7 +71,8 @@ def make_ctx(tmp_path, args=None, **over) -> core.Context:
 def test_parse_record_raw_usage():
     rec = core.parse_record(usage(0, "m1"))
     assert rec == {"prompt": 1000, "hit": 800, "miss": 200, "output": 100,
-                   "model": "deepseek-v4.1-flash", "message_id": "m1"}
+                   "model": "deepseek-v4.1-flash", "message_id": "m1",
+                   "credit": None, "external": False}
 
 
 def test_parse_record_cached_tokens_fallback():
@@ -101,7 +102,8 @@ def test_parse_record_message_usage():
     }
     rec = core.parse_record(record)
     assert rec == {"prompt": 500, "hit": 100, "miss": 400, "output": 50,
-                   "model": "glm-4.6", "message_id": "m3"}
+                   "model": "glm-4.6", "message_id": "m3", "credit": None,
+                   "external": False}
 
 
 def test_parse_record_without_usage_returns_none():
@@ -248,3 +250,341 @@ def test_build_parser_defaults():
     assert args.peak == "auto"
     assert args.top == 20
     assert args.once is False
+
+
+# ---------------------------------------------------------------- sub-agents
+def write_subagent(root, sid: str, name: str, records: list[dict],
+                   project: str = "proj"):
+    folder = root / "projects" / project / sid / "subagents"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"agent-{name}.jsonl"
+    path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def teammate(name: str) -> dict:
+    return {
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text",
+                     "text": f'<teammate-message teammate_id="team-lead" '
+                             f'summary="Initial task assignment for {name}">go</teammate-message>'}],
+    }
+
+
+def test_collect_merges_subagent_usage(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [usage(ts(2026, 11, 11, 10), "m1")])
+    write_subagent(ctx.root, "s1", "grid", [
+        teammate("grid"),
+        usage(ts(2026, 11, 11, 11), "a1", prompt=2000, hit=1000, out=500),
+        usage(ts(2026, 11, 11, 11), "a2", prompt=1000, hit=1000, out=100),
+    ])
+
+    snap = core.collect(ctx)
+
+    assert snap.sub_files == 1
+    assert len(snap.rows) == 1
+    row = snap.rows[0]
+    assert row["requests"] == 3           # 1 直连 + 2 子 agent
+    assert row["subagents"] == 1
+    assert row["sub_requests"] == 2
+    assert row["sub_tokens"] == 3600
+    assert snap.subagents["s1"][0]["title"] == "grid"
+    assert snap.total["requests"] == 3
+    assert snap.daily_total["2026-11-11"]["requests"] == 3
+
+
+def test_subagent_duplicate_message_id_counted_once(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [usage(ts(2026, 11, 11, 10), "shared")])
+    write_subagent(ctx.root, "s1", "ink", [teammate("ink"),
+                                           usage(ts(2026, 11, 11, 10), "shared")])
+    snap = core.collect(ctx)
+    assert snap.rows[0]["requests"] == 1
+    assert snap.rows[0]["subagents"] == 0   # 子 agent 没有独立用量，不单列
+
+
+def test_other_models_annotated_but_not_billed(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "mix", [
+        usage(ts(2026, 11, 11, 10), "m1", model="deepseek-v4.1-flash"),
+        usage(ts(2026, 11, 11, 10), "m2", model="glm-5.3-flash", prompt=5000),
+    ])
+    write_session(ctx.root, "only_glm", [
+        usage(ts(2026, 11, 11, 10), "g1", model="hy4-free", prompt=4000),
+    ])
+
+    snap = core.collect(ctx)
+
+    mix = next(r for r in snap.rows if r["sid"] == "mix")
+    assert mix["requests"] == 1
+    assert dict(mix["all_models"]) == {"deepseek-v4.1-flash": 1, "glm-5.3-flash": 1}
+    assert mix["model_tokens"]["glm-5.3-flash"] == 5100
+    assert mix["all_requests"] == 2
+    # 只用非 Flash 模型的会话仍然出现在列表里，费用为 0
+    glm = next(r for r in snap.rows if r["sid"] == "only_glm")
+    assert glm["requests"] == 0 and glm["cost"] == 0
+    assert glm["all_requests"] == 1
+    assert snap.total["requests"] == 1
+    assert core.other_models(glm) == ["hy4-free"]
+
+
+def test_all_model_daily_buckets_for_range_annotation(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 11, 10), "m1", model="deepseek-v4.1-flash"),
+        usage(ts(2026, 11, 12, 10), "m2", model="hy3"),
+    ])
+    snap = core.collect(ctx)
+    day = snap.all_daily_by_session["s1"]
+    assert day["2026-11-12"]["models"]["hy3"] == [1, 1100]
+    assert day["2026-11-11"]["models"]["deepseek-v4.1-flash"][0] == 1
+
+
+def test_file_cache_invalidates_on_change(tmp_path):
+    ctx = make_ctx(tmp_path)
+    path = write_session(ctx.root, "s1", [usage(ts(2026, 11, 11, 10), "m1")])
+    assert core.collect(ctx).total["requests"] == 1
+    assert core.collect(ctx).total["requests"] == 1     # 命中缓存，结果一致
+
+    path.write_text(json.dumps(usage(ts(2026, 11, 11, 11), "m2")) + "\n"
+                    + json.dumps(usage(ts(2026, 11, 11, 12), "m3")) + "\n",
+                    encoding="utf-8")
+    assert core.collect(ctx).total["requests"] == 2
+
+
+# ---------------------------------------------------------------- 回归用例
+def test_list_mode_handles_unbilled_only_session(tmp_path):
+    """--list 曾对 models 为空的会话取 most_common(1)[0] 越界。"""
+    ctx = make_ctx(tmp_path, args=make_args(list=True))
+    write_session(ctx.root, "glm", [usage(ts(2026, 11, 11, 10), "g1", model="glm-5.3-flash")])
+    snap = core.collect(ctx)
+    report = core.build_report(ctx, snap)
+    assert "未计费" in report
+
+
+def test_since_filter_keeps_in_range_subagent_with_shared_id(tmp_path):
+    """区间外记录不应占用 messageId，把区间内的子 agent 用量挤掉。"""
+    ctx = make_ctx(tmp_path, args=make_args(since="2026-11-12"))
+    ctx.since = date(2026, 11, 12)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 10, 10), "dup", model="deepseek-v4.1-flash"),
+    ])
+    write_subagent(ctx.root, "s1", "grid", [
+        teammate("grid"),
+        usage(ts(2026, 11, 12, 10), "dup", model="deepseek-v4.1-flash"),
+    ])
+    snap = core.collect(ctx)
+    assert snap.total["requests"] == 1
+    assert snap.rows[0]["requests"] == 1
+
+
+def test_sub_file_count_survives_title_filter(tmp_path):
+    ctx = make_ctx(tmp_path, args=make_args(title="不存在的标题"))
+    write_session(ctx.root, "s1", [usage(ts(2026, 11, 11, 10), "m1")])
+    write_subagent(ctx.root, "s1", "ink", [teammate("ink"),
+                                           usage(ts(2026, 11, 11, 11), "a1")])
+    snap = core.collect(ctx)
+    assert snap.rows == []
+    assert snap.files == 1 and snap.sub_files == 1
+
+
+def test_export_includes_subagent_fields(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [usage(ts(2026, 11, 11, 10), "m1")])
+    write_subagent(ctx.root, "s1", "prism", [teammate("prism"),
+                                             usage(ts(2026, 11, 11, 11), "a1")])
+    snap = core.collect(ctx)
+    ctx.args.csv = str(tmp_path / "o.csv")
+    ctx.args.json = str(tmp_path / "o.json")
+    core.export_files(ctx, snap, quiet=True)
+    head = (tmp_path / "o.csv").read_text(encoding="utf-8-sig").splitlines()[0]
+    assert head.endswith("sub_agents,sub_requests,sub_tokens,sub_cost_cny,other_models,"
+                         "credits,credit_records,no_credit_records")
+    payload = json.loads((tmp_path / "o.json").read_text(encoding="utf-8"))
+    session = payload["sessions"][0]
+    assert session["subagents_detail"][0]["name"] == "prism"
+    assert payload["total"]["all_models"]["deepseek-v4.1-flash"] == 2
+
+
+# ---------------------------------------------------------------- 积分
+def test_credits_aggregate_and_missing(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 11, 10), "m1", credit=1.5),
+        usage(ts(2026, 11, 11, 11), "m2"),                 # 没有 credit 字段
+    ])
+    snap = core.collect(ctx)
+    row = snap.rows[0]
+    assert row["credit"] == pytest.approx(1.5)
+    assert row["credit_records"] == 1
+    assert row["no_credit_records"] == 1
+    day = snap.daily_total["2026-11-11"]
+    assert day["credit"] == pytest.approx(1.5)
+    assert day["credit_recs"] == 1 and day["no_credit"] == 1
+    assert snap.total["credit"] == pytest.approx(1.5)
+
+
+def test_zero_credit_is_recorded_not_missing(tmp_path):
+    """免费模型的 credit=0 是有效值，不能当成缺记录。"""
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "free", [
+        usage(ts(2026, 11, 11, 10), "f1", model="hy4-free", credit=0),
+    ])
+    snap = core.collect(ctx)
+    row = snap.rows[0]
+    assert row["credit"] == 0
+    assert row["credit_records"] == 1
+    assert row["no_credit_records"] == 0
+
+
+def test_credits_include_unbilled_models(tmp_path):
+    """积分是平台实际扣减，非 Flash 模型也要计入（与费用口径不同）。"""
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "glm", [
+        usage(ts(2026, 11, 11, 10), "g1", model="glm-5.3-flash", credit=2.5),
+    ])
+    snap = core.collect(ctx)
+    row = snap.rows[0]
+    assert row["requests"] == 0 and row["cost"] == 0
+    assert row["credit"] == pytest.approx(2.5)
+    assert snap.total["credit"] == pytest.approx(2.5)
+
+
+# ---------------------------------------------------------------- 全部 / 仅平台口径
+def test_cost_split_excludes_custom_local(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 11, 10), "wb", prompt=1000, hit=1000, out=0, credit=1.0),
+        usage(ts(2026, 11, 11, 11), "ext", model="deepseek-flash", prompt=2000,
+              hit=0, out=1000, request_model_id="custom-local:deepseek-flash"),
+    ])
+    snap = core.collect(ctx)
+    row = snap.rows[0]
+    # 11:00 属高峰：命中 0.04、未命中 2.0、输出 8.0 元/百万
+    assert row["cost"] == pytest.approx(0.00004 + 0.004 + 0.008, rel=1e-6)
+    assert row["cost_wb"] == pytest.approx(0.00004, rel=1e-6)
+    assert row["tokens_wb"] == 1000
+    assert row["total"] == 4000
+    assert snap.total["cost_wb"] == pytest.approx(0.00004, rel=1e-6)
+
+
+def test_daily_bucket_keeps_both_cost_scopes(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 11, 10), "wb", prompt=1000, hit=1000, out=0, credit=1.0),
+        usage(ts(2026, 11, 11, 11), "ext", model="deepseek-flash", prompt=0,
+              hit=0, out=1000, request_model_id="custom-local:deepseek-flash"),
+    ])
+    snap = core.collect(ctx)
+    day = snap.daily_total["2026-11-11"]
+    assert day["cost"] == pytest.approx(0.00004 + 0.008, rel=1e-6)
+    assert day["cost_wb"] == pytest.approx(0.00004, rel=1e-6)
+    assert day["tokens_wb"] == 1000
+
+
+# ---------------------------------------------------------------- 日期范围
+def test_parse_date_bounds_valid_and_empty():
+    assert core.parse_date_bounds("", "") == (None, None)
+    assert core.parse_date_bounds("2026-11-01", "2026-11-30") == (
+        date(2026, 11, 1), date(2026, 11, 30))
+    assert core.parse_date_bounds("2026-11-01", "") == (date(2026, 11, 1), None)
+    assert core.parse_date_bounds("", "2026-11-30") == (None, date(2026, 11, 30))
+
+
+def test_parse_date_bounds_rejects_bad_input():
+    with pytest.raises(ValueError, match="--since"):
+        core.parse_date_bounds("2026/11/01", "")
+    with pytest.raises(ValueError, match="--until"):
+        core.parse_date_bounds("", "not-a-date")
+    with pytest.raises(ValueError, match="不能晚于"):
+        core.parse_date_bounds("2026-11-30", "2026-11-01")
+
+
+def test_cli_rejects_reversed_date_bounds(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "wb"
+    (root / "projects").mkdir(parents=True)
+    monkeypatch.setattr(sys, "argv", [
+        "token_cost.py", "--root", str(root), "--once", "--offline", "--no-pause",
+        "--since", "2026-11-30", "--until", "2026-11-01",
+    ])
+    assert core.main() == 2
+    assert "--since 不能晚于 --until" in capsys.readouterr().out
+
+
+def test_collect_populates_subagent_daily_buckets(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [usage(ts(2026, 11, 11, 10), "m1")])
+    write_subagent(ctx.root, "s1", "grid", [
+        teammate("grid"),
+        usage(ts(2026, 11, 11, 10), "a1", prompt=2000, hit=1000, out=500, credit=3.0),
+        usage(ts(2026, 11, 12, 10), "a2", prompt=1000, hit=1000, out=100, credit=1.5),
+    ])
+    snap = core.collect(ctx)
+    days = snap.sub_daily["s1"]["agent-grid"]
+    assert set(days) == {"2026-11-11", "2026-11-12"}
+    d1 = days["2026-11-11"]
+    assert d1["requests"] == 1 and d1["all_requests"] == 1
+    assert d1["total"] == 2500 and d1["all_tokens"] == 2500
+    assert d1["credit"] == pytest.approx(3.0) and d1["credit_recs"] == 1
+    assert d1["models"] == {"deepseek-v4.1-flash": 1}
+    assert d1["peak"] == 1 and d1["offpeak"] == 0
+    d2 = days["2026-11-12"]
+    assert d2["requests"] == 1 and d2["total"] == 1100
+    assert d2["credit"] == pytest.approx(1.5)
+    # 子 agent 的两天合计仍与顶层统计一致
+    sub = snap.subagents["s1"][0]
+    assert sub["requests"] == 2
+    assert sum(d["total"] for d in days.values()) == sub["total"]
+    assert sum(d["cost"] for d in days.values()) == pytest.approx(sub["cost"])
+    assert sum(d["credit"] for d in days.values()) == pytest.approx(sub["credit"])
+
+
+def test_export_json_records_range_bounds(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 10, 10), "m1"),
+        usage(ts(2026, 11, 12, 10), "m2"),
+    ])
+    ctx.since, ctx.until = date(2026, 11, 11), date(2026, 11, 12)
+    snap = core.collect(ctx)
+    assert snap.total["requests"] == 1
+    ctx.args.json = str(tmp_path / "range.json")
+    ctx.args.csv = str(tmp_path / "range.csv")
+    core.export_files(ctx, snap, quiet=True)
+    payload = json.loads((tmp_path / "range.json").read_text(encoding="utf-8"))
+    assert payload["since"] == "2026-11-11"
+    assert payload["until"] == "2026-11-12"
+    assert sorted(payload["daily"]) == ["2026-11-12"]
+    assert payload["total"]["requests"] == 1
+
+
+def test_concurrent_collect_is_thread_safe(tmp_path):
+    """扫描线程与导出采集可能并发，文件缓存不得抛出字典变更异常。"""
+    import threading
+
+    ctx = make_ctx(tmp_path)
+    for i in range(30):
+        write_session(ctx.root, f"s{i}", [
+            usage(ts(2026, 11, 11, 10), f"m{i}-{j}") for j in range(4)
+        ])
+    errors: list[Exception] = []
+    totals: list[int] = []
+
+    def worker():
+        try:
+            for _ in range(6):
+                totals.append(core.collect(ctx).total["requests"])
+        except Exception as exc:  # pragma: no cover - 失败时打印原因
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors
+    assert totals and set(totals) == {120}
