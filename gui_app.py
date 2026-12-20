@@ -3,7 +3,7 @@
 """WorkBuddy Token 费用看板 —— 图形界面版（PySide6 / Qt6）。
 
 深色数据看板：KPI 卡片 + 可切换指标的时间序列柱状图 + 任务明细表。
-点击任意任务行，会打开该任务独立的图表窗口（今天按小时、历史按天）。
+点击任意任务行，会打开该任务独立的图表窗口（今天或自定义单日按小时、其余按天）。
 数据全部只读自 ~/.workbuddy，定价复用 token_cost.py。
 """
 
@@ -516,14 +516,34 @@ def single_day_iso(range_key: str, custom_start: date | None, custom_end: date |
 
 
 def hourly_view(snap, day: str):
-    """取某个自然日的分时映射：(全局小时桶, sid->小时桶, sid->全模型小时桶)。"""
-    total = (getattr(snap, "hourly_total_by_day", None) or {}).get(day, {})
-    by_sid = {sid: days[day]
-              for sid, days in (getattr(snap, "hourly_by_session_day", None) or {}).items()
-              if day in days}
-    all_by_sid = {sid: days[day]
-                  for sid, days in (getattr(snap, "all_hourly_by_session_day", None) or {}).items()
-                  if day in days}
+    """取某个自然日的分时映射：(全局小时桶, sid->小时桶, sid->全模型小时桶)。
+
+    新快照直接读按日留档；只有旧字段的旧快照在取今天时回退到当日视图。
+    """
+    legacy_today = day == getattr(snap, "today", "")
+    total_by_day = getattr(snap, "hourly_total_by_day", None)
+    if total_by_day:
+        total = total_by_day.get(day, {})
+    elif legacy_today:
+        total = getattr(snap, "hourly_total", None) or {}
+    else:
+        total = {}
+
+    sess_by_day = getattr(snap, "hourly_by_session_day", None)
+    if sess_by_day:
+        by_sid = {sid: days[day] for sid, days in sess_by_day.items() if day in days}
+    elif legacy_today:
+        by_sid = dict(getattr(snap, "hourly_by_session", None) or {})
+    else:
+        by_sid = {}
+
+    all_by_day = getattr(snap, "all_hourly_by_session_day", None)
+    if all_by_day:
+        all_by_sid = {sid: days[day] for sid, days in all_by_day.items() if day in days}
+    elif legacy_today:
+        all_by_sid = dict(getattr(snap, "all_hourly_by_session", None) or {})
+    else:
+        all_by_sid = {}
     return total, by_sid, all_by_sid
 
 
@@ -3011,7 +3031,7 @@ class DetailWindow(QDialog):
             s, e = self._effective_range() if self.snap else (today, today)
             self.range_btn.set_state("日期范围", False)
         days = (e - s).days + 1
-        suffix = "，按小时" if s == e else ""
+        suffix = "，按小时" if self._hourly_day() else ""
         self.range_btn.setToolTip(
             f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天{suffix}）\n"
             "点击打开日历选择该任务的任意日期范围")
@@ -3118,8 +3138,8 @@ class DetailWindow(QDialog):
         snap = self.snap
         day = self._hourly_day()
         if day:
-            days = (getattr(snap, "hourly_by_session_day", None) or {}).get(self.sid) or {}
-            return days.get(day, {}), list(range(24)), True, day
+            _, by_sid, _ = hourly_view(snap, day)
+            return by_sid.get(self.sid, {}), list(range(24)), True, day
         today = date.fromisoformat(snap.today)
         if self.range_key == "custom" and self.custom_start and self.custom_end:
             keys = day_span(self.custom_start, self.custom_end)
@@ -3141,8 +3161,8 @@ class DetailWindow(QDialog):
         buckets, keys, hourly, day_iso = self._source()
         agg = sum_buckets(buckets, keys)
         if hourly:
-            all_sid_map = ((getattr(self.snap, "all_hourly_by_session_day", None) or {})
-                           .get(self.sid) or {}).get(day_iso, {})
+            _, _, all_by_sid = hourly_view(self.snap, day_iso)
+            all_sid_map = all_by_sid.get(self.sid, {})
         else:
             all_sid_map = self.snap.all_daily_by_session.get(self.sid, {})
         counts, toks = sum_all_models(all_sid_map, keys)

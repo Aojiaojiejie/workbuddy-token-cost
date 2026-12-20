@@ -614,7 +614,9 @@ def test_collect_archives_hourly_for_every_day(tmp_path):
     snap = core.collect(ctx)
 
     day1, day2 = "2026-11-11", "2026-11-12"
-    assert set(snap.hourly_total_by_day) == {day1, day2, snap.today}
+    # 动态“今天”的记录可能恰逢跨午夜落到前一天，这里只要求至少包含两个固定日期
+    assert {day1, day2} <= set(snap.hourly_total_by_day)
+    assert len(snap.hourly_total_by_day) <= 3
     assert sorted(snap.hourly_total_by_day[day1]) == [10, 20, 22]
     assert sorted(snap.hourly_total_by_day[day2]) == [9]
 
@@ -652,18 +654,19 @@ def test_collect_archives_hourly_for_every_day(tmp_path):
                 assert _hourly_sum(hours, field) == pytest.approx(slot[field]), (sid, day, field)
 
     # 兼容字段：当日视图直接引用按日留档里的今天
-    assert snap.hourly_total == snap.hourly_total_by_day[snap.today]
-    assert set(snap.hourly_by_session) == {
-        sid for sid, days in snap.hourly_by_session_day.items() if snap.today in days}
-    assert set(snap.all_hourly_by_session) == {
-        sid for sid, days in snap.all_hourly_by_session_day.items() if snap.today in days}
+    assert snap.hourly_total == snap.hourly_total_by_day.get(snap.today, {})
+    assert snap.hourly_by_session == {
+        sid: days[snap.today] for sid, days in snap.hourly_by_session_day.items()
+        if snap.today in days}
+    assert snap.all_hourly_by_session == {
+        sid: days[snap.today] for sid, days in snap.all_hourly_by_session_day.items()
+        if snap.today in days}
 
     # 导出 JSON 带按日分时桶，小时键为字符串且与日桶合计一致
     ctx.args.json = str(tmp_path / "hours.json")
     core.export_files(ctx, snap, quiet=True)
     payload = json.loads((tmp_path / "hours.json").read_text(encoding="utf-8"))
-    assert set(payload["hourly_today"]) == set(payload["hourly_by_day"][snap.today])
-    assert payload["hourly_today"] == payload["hourly_by_day"][snap.today]
+    assert payload["hourly_today"] == payload["hourly_by_day"].get(snap.today, {})
     assert sorted(payload["hourly_by_day"][day1]) == ["10", "20", "22"]
     assert sum(h["cost"] for h in payload["hourly_by_day"][day1].values()) == pytest.approx(
         payload["daily"][day1]["cost"])

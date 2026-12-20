@@ -694,28 +694,31 @@ def _seed_hourly_day(root, today: date) -> date:
     pdir = root / "projects" / "p"
     _write_jsonl(pdir / "alpha.jsonl", [
         {"type": "ai-title", "content": "Alpha 任务"},
-        _usage(_ts(d, 0, 0), "a0", prompt=1000, hit=800, out=100, credit=1.0),
-        _usage(_ts(d, 9, 5), "a1", prompt=2000, hit=1500, out=300, credit=2.0),
-        _usage(_ts(d, 9, 45), "a2", prompt=800, hit=400, out=200, credit=0.8),
-        _usage(_ts(d, 14, 10), "a3", prompt=1200, hit=1000, out=150, credit=1.2),
-        _usage(_ts(d, 23, 59), "a4", prompt=500, hit=500, out=50, credit=0.5),
-        _usage(_ts(d - timedelta(days=1), 10, 0), "x1", credit=9.0),
+        _usage(_ts(d, 0, 0), "a0", prompt=1_000_000, hit=800_000, out=100_000, credit=1.0),
+        _usage(_ts(d, 9, 5), "a1", prompt=2_000_000, hit=1_500_000, out=300_000, credit=2.0),
+        _usage(_ts(d, 9, 45), "a2", prompt=800_000, hit=400_000, out=200_000, credit=0.8),
+        _usage(_ts(d, 14, 10), "a3", prompt=1_200_000, hit=1_000_000, out=150_000, credit=1.2),
+        _usage(_ts(d, 23, 59), "a4", prompt=500_000, hit=500_000, out=50_000, credit=0.5),
+        _usage(_ts(d - timedelta(days=1), 10, 0), "x1", prompt=3_000_000, hit=3_000_000,
+               out=0, credit=9.0),
     ])
     _write_jsonl(pdir / "beta.jsonl", [
         {"type": "ai-title", "content": "Beta 任务"},
-        _usage(_ts(d, 9, 20), "b1", model="deepseek-v4-flash", prompt=1000, hit=700,
-               out=120, credit=1.4),
-        _usage(_ts(d, 9, 30), "b2", model="glm-5.3-flash", prompt=4000, hit=0,
-               out=500, credit=3.0),
-        _usage(_ts(d, 15, 30), "b3", model="deepseek-flash", prompt=2000, hit=0,
-               out=1000, request_model_id="custom-local:deepseek-flash"),
-        _usage(_ts(d + timedelta(days=1), 8, 0), "n1", credit=8.0),
+        _usage(_ts(d, 9, 20), "b1", model="deepseek-v4-flash", prompt=1_000_000,
+               hit=700_000, out=120_000, credit=1.4),
+        _usage(_ts(d, 9, 30), "b2", model="glm-5.3-flash", prompt=4_000_000, hit=0,
+               out=500_000, credit=3.0),
+        _usage(_ts(d, 15, 30), "b3", model="deepseek-flash", prompt=2_000_000, hit=0,
+               out=1_000_000, request_model_id="custom-local:deepseek-flash"),
+        _usage(_ts(d + timedelta(days=1), 8, 0), "n1", prompt=1_000_000, hit=1_000_000,
+               out=0, credit=8.0),
     ])
     _write_jsonl(pdir / "alpha" / "subagents" / "agent-grid.jsonl", [
         _teammate("grid"),
-        _usage(_ts(d, 11, 20), "g1", prompt=1500, hit=1000, out=200, credit=1.5),
-        _usage(_ts(d - timedelta(days=1), 11, 20), "g2", prompt=1200, hit=1000,
-               out=100, credit=1.0),
+        _usage(_ts(d, 11, 20), "g1", prompt=1_500_000, hit=1_000_000, out=200_000,
+               credit=1.5),
+        _usage(_ts(d - timedelta(days=1), 11, 20), "g2", prompt=1_200_000, hit=1_000_000,
+               out=100_000, credit=1.0),
     ])
     return d
 
@@ -743,6 +746,7 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         # 与核心层 --since/--until 单独采集的结果逐项对齐（只含 d 当天）
         truth = core.collect(replace(win.ctx, args=copy.copy(win.ctx.args),
                                      since=d, until=d))
+        assert truth.total["cost"] > 1 and truth.total["cost_wb"] > 1
         got = {r["sid"]: r for r in win.rows}
         assert set(got) == {r["sid"] for r in truth.rows} == {"alpha", "beta"}
         for r in truth.rows:
@@ -776,7 +780,7 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         # 子 agent 精确到该日（仅 11:00 那次，不含前一天）
         alpha = got["alpha"]
         assert alpha["sub_in_range"] == 1
-        assert alpha["sub_requests"] == 1 and alpha["sub_tokens"] == 1700
+        assert alpha["sub_requests"] == 1 and alpha["sub_tokens"] == 1_700_000
         assert alpha["_subs"][0]["title"] == "grid"
         assert alpha["sub_cost"] == pytest.approx(alpha["_subs"][0]["cost"])
 
@@ -815,6 +819,7 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         assert win.scope_btn.text() == "全部调用"
 
         # 与「今天」维度界面一致：同指标下颜色、样式、标题、24 点与轴标签格式相同
+        snap_today = date.fromisoformat(snap.today)
         win.metric_seg.set_value("tokens")
         win.on_metric_changed("tokens")
         qapp.processEvents()
@@ -825,7 +830,7 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         assert win._range_source(win.last_snap)[3] is True
         assert (win.chart._color.name(), win.chart._style, win.chart_title.text(),
                 [p["label"] for p in win.chart._points]) == single_style
-        assert win.chart_meta.text() == f"· 按小时（{today:%m-%d}）"
+        assert win.chart_meta.text() == f"· 按小时（{snap_today:%m-%d}）"
         win.metric_seg.set_value("cost")
         win.on_metric_changed("cost")
         qapp.processEvents()
@@ -855,6 +860,7 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         assert dhourly is True and dkeys == list(range(24)) and day_iso == day
         assert sorted(buckets) == [0, 9, 11, 14, 23]          # 11:00 含子 agent 的 1 次请求
         alpha_truth = next(r for r in truth.rows if r["sid"] == "alpha")
+        assert alpha_truth["cost"] > 10
         assert gui_app.sum_buckets(buckets, dkeys)["requests"] == alpha_truth["requests"]
         assert dlg.main_total.text() == gui_app.fmt_money(alpha_truth["cost"])
         assert dlg.range_meta.text() == f"· 按小时（{d:%m-%d}）"
@@ -890,7 +896,10 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         assert sorted(bprev) == [10, 11]
         truth_prev = core.collect(replace(win.ctx, args=copy.copy(win.ctx.args),
                                           since=prev, until=prev))
-        assert dlg.main_total.text() == gui_app.fmt_money(truth_prev.total["cost"])
+        prev_alpha = next(r for r in truth_prev.rows if r["sid"] == "alpha")
+        assert prev_alpha["cost"] > 1
+        assert dlg.main_total.text() == gui_app.fmt_money(prev_alpha["cost"])
+        assert dlg.main_total.text() != "¥0.00"
         assert [dlg.tbl.item(i, 0).text() for i in range(dlg.tbl.rowCount())] == [
             f"{prev.isoformat()} 11:00", f"{prev.isoformat()} 10:00"]
         assert dlg.mode_seg._buttons[0].text() == "分时明细"
@@ -1006,6 +1015,105 @@ def test_single_day_detail_unbilled_only_session(qapp, tmp_path):
         assert dlg.tbl.item(0, 5).text() == "2.5"
         assert "2.5" in dlg.k_credit.value.text()
         assert dlg.mode_seg.isHidden()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_hourly_view_falls_back_to_legacy_today_fields(qapp, tmp_path):
+    """只带旧字段的快照：今天视图回退到旧字段，新按日字段缺失时历史单日为空而非崩溃。"""
+    today = datetime.now(core.CN_TZ).date()
+    root = tmp_path / "wb"
+    _write_jsonl(root / "projects" / "p" / "legacy.jsonl", [
+        {"type": "ai-title", "content": "Legacy 任务"},
+        _usage(_ts(today, 12, 0), "l1", prompt=2_000_000, hit=1_000_000,
+               out=1_000_000, credit=1.5),
+        _usage(_ts(today, 12, 30), "l2", prompt=2_000_000, hit=0, out=1_000_000,
+               credit=1.5),
+        _usage(_ts(today - timedelta(days=1), 12, 0), "l3", credit=0.5),
+    ])
+    opts = SimpleNamespace(root=str(root), title="", interval=3600.0, offline=True,
+                           topmost=False, detail="", range="today", since="", until="")
+    win = gui_app.MainWindow(opts)
+    try:
+        win.resize(1280, 900)
+        assert wait_until(qapp, lambda: win.last_snap is not None)
+        snap = win.last_snap
+        assert snap.today == today.isoformat()
+        legacy = replace(snap, hourly_total_by_day={}, hourly_by_session_day={},
+                         all_hourly_by_session_day={})
+        assert gui_app.hourly_view(legacy, snap.today) == gui_app.hourly_view(snap, snap.today)
+        assert gui_app.hourly_view(legacy, (today - timedelta(days=1)).isoformat())[0] == {}
+
+        win.on_snapshot((legacy, 2), keep_prev=True)
+        qapp.processEvents()
+        assert win.last_snap is legacy
+        total_map, by_sid, keys, hourly = win._range_source(legacy)
+        assert hourly is True and keys == list(range(24))
+        assert sorted(total_map) == [12] and by_sid["legacy"][12]["requests"] == 2
+        assert len(win.chart._points) == 24
+        assert sum(p["value"] for p in win.chart._points) > 0
+        assert len(win.view_rows) == 1 and win.view_rows[0]["sid"] == "legacy"
+        assert win.chart_total.text() != "¥0.00"
+
+        win.open_detail(win.view_rows[0])
+        qapp.processEvents()
+        dlg = win.details["legacy"]
+        b, k, h, day_iso = dlg._source()
+        assert h is True and day_iso == snap.today and sorted(b) == [12]
+        assert gui_app.sum_buckets(b, k)["requests"] == 2
+        assert len(dlg.main_chart._points) == 24
+        assert dlg.main_total.text() != "¥0.00"
+        assert "3.0" in dlg.k_credit.value.text()
+        assert dlg.tbl.rowCount() == 1
+        assert dlg.tbl.item(0, 0).text() == f"{snap.today} 12:00"
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_detail_all_range_tooltip_matches_daily_source(qapp, tmp_path):
+    """「全部」在某任务仅有今天数据时有效范围收缩为 1 天，但视图仍按天，提示不得误标按小时。"""
+    today = datetime.now(core.CN_TZ).date()
+    root = tmp_path / "wb"
+    _write_jsonl(root / "projects" / "p" / "only_today.jsonl", [
+        {"type": "ai-title", "content": "OnlyToday 任务"},
+        _usage(_ts(today, 12, 0), "o1", prompt=2_000_000, hit=1_000_000, out=1_000_000,
+               credit=1.0),
+    ])
+    opts = SimpleNamespace(root=str(root), title="", interval=3600.0, offline=True,
+                           topmost=False, detail="", range="all", since="", until="")
+    win = gui_app.MainWindow(opts)
+    try:
+        win.resize(1280, 900)
+        assert wait_until(qapp, lambda: win.last_snap is not None)
+        assert win.range_key == "all"
+        win.open_detail(win.rows[0])
+        qapp.processEvents()
+        dlg = win.details["only_today"]
+        assert dlg.range_key == "all"
+        assert dlg._effective_range() == (today, today)
+        assert dlg._hourly_day() == ""
+        assert dlg._source()[2] is False
+        assert "按小时" not in dlg.range_btn.toolTip()
+        assert "（1 天）" in dlg.range_btn.toolTip()
+        assert dlg.range_meta.text().startswith("· 按天")
+        assert dlg.main_total.text() != "¥0.00"
+
+        # 切到「今天」预设：同一任务按小时，提示与数据源一致
+        dlg._on_range("today")
+        qapp.processEvents()
+        assert dlg._source()[2] is True
+        assert "按小时" in dlg.range_btn.toolTip()
+        assert dlg.range_meta.text() == f"· 按小时（{today:%m-%d}）"
+        assert len(dlg.main_chart._points) == 24
+
+        # 切回「全部」：提示恢复不带按小时
+        dlg._on_range("all")
+        qapp.processEvents()
+        assert dlg._source()[2] is False
+        assert "按小时" not in dlg.range_btn.toolTip()
+        assert dlg.range_meta.text().startswith("· 按天")
     finally:
         win.close()
         qapp.processEvents()
