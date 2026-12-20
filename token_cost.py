@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "5.4.0"
+VERSION = "5.5.0"
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
 # 定价页正常约 100 KB；上限用于挡住异常或恶意超大响应，避免一次性读入内存
@@ -330,10 +330,13 @@ class Snapshot:
     # 按北京日期聚合：日期字符串 -> {requests, prompt, hit, miss, output, total, cost, peak, offpeak}
     daily_total: dict = field(default_factory=dict)
     daily_by_session: dict = field(default_factory=dict)
-    # 当天按小时聚合：小时(0-23) -> 同上结构，供"今天"分时柱状图使用
+    # 当天按小时聚合：小时(0-23) -> 同上结构，供"今天"分时柱状图使用；由按日分时留档派生
     today: str = ""
     hourly_total: dict = field(default_factory=dict)
     hourly_by_session: dict = field(default_factory=dict)
+    # 任意自然日的分时留档：日期 -> 小时 -> 桶，单日筛选时无需重扫即可画出该日分时图
+    hourly_total_by_day: dict = field(default_factory=dict)
+    hourly_by_session_day: dict = field(default_factory=dict)
     # 父会话 sid -> 该会话拉起的子 agent 列表（团队成员）
     subagents: dict = field(default_factory=dict)
     # sid -> 子 agent id -> 日期 -> 当日用量，用于按任意日期范围准确聚合子 agent
@@ -342,6 +345,7 @@ class Snapshot:
     # 含未计费模型的按日/按小时留档：sid -> day/hour -> {requests, tokens, models}
     all_daily_by_session: dict = field(default_factory=dict)
     all_hourly_by_session: dict = field(default_factory=dict)
+    all_hourly_by_session_day: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -477,13 +481,22 @@ def collect(ctx: Context) -> Snapshot:
     sub_files = sum(len(v) for v in sub_map.values())
     daily_total: dict[str, dict] = {}
     daily_by_session: dict[str, dict] = {}
-    hourly_total: dict[int, dict] = {}
-    hourly_by_session: dict[str, dict] = {}
+    hourly_by_day: dict[str, dict[int, dict]] = {}
+    hourly_by_session_day: dict[str, dict[str, dict[int, dict]]] = {}
     all_daily: dict[str, dict] = {}
-    all_hourly: dict[str, dict] = {}
+    all_hourly_by_session_day: dict[str, dict[str, dict[int, dict]]] = {}
     sub_daily: dict[str, dict] = {}
     today = datetime.now(CN_TZ).date().isoformat()
     scanned: set[str] = set()
+
+    def hour_slot(day_map: dict, key: str, hour: int, factory) -> dict:
+        slots = day_map.get(key)
+        if slots is None:
+            slots = day_map[key] = {}
+        bucket = slots.get(hour)
+        if bucket is None:
+            bucket = slots[hour] = factory()
+        return bucket
 
     def apply(records, targets, sid: str, seen: set,
               sub_days: dict | None = None) -> None:
@@ -535,10 +548,11 @@ def collect(ctx: Context) -> Snapshot:
                 else:
                     gb["credit"] += credit
                     gb["credit_recs"] += 1
-                if day == today and hour is not None:
-                    hslot = all_hourly.setdefault(sid, {}).setdefault(
-                        hour, {"requests": 0, "tokens": 0, "models": {},
-                               "credit": 0.0, "credit_recs": 0, "no_credit": 0})
+                if hour is not None:
+                    hdays = all_hourly_by_session_day.setdefault(sid, {})
+                    hslot = hour_slot(hdays, day, hour, lambda: {
+                        "requests": 0, "tokens": 0, "models": {},
+                        "credit": 0.0, "credit_recs": 0, "no_credit": 0})
                     hslot["requests"] += 1
                     hslot["tokens"] += tokens
                     if credit is None:
@@ -549,7 +563,7 @@ def collect(ctx: Context) -> Snapshot:
                     hm = hslot["models"].setdefault(model_raw, [0, 0])
                     hm[0] += 1
                     hm[1] += tokens
-                    hb = hourly_total.setdefault(hour, new_daily())
+                    hb = hour_slot(hourly_by_day, day, hour, new_daily)
                     if not external:
                         hb["tokens_wb"] += tokens
                     if credit is None:
@@ -628,11 +642,12 @@ def collect(ctx: Context) -> Snapshot:
                            cost if not external else 0.0)
                 bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
                     day, new_daily()), rec, cost, peak, cost if not external else 0.0)
-                if day == today and hour is not None:
-                    bucket_add(hourly_total.setdefault(hour, new_daily()), rec, cost, peak,
+                if hour is not None:
+                    bucket_add(hour_slot(hourly_by_day, day, hour, new_daily),
+                               rec, cost, peak, cost if not external else 0.0)
+                    bucket_add(hour_slot(hourly_by_session_day.setdefault(sid, {}),
+                                         day, hour, new_daily), rec, cost, peak,
                                cost if not external else 0.0)
-                    bucket_add(hourly_by_session.setdefault(sid, {}).setdefault(
-                        hour, new_daily()), rec, cost, peak, cost if not external else 0.0)
 
     for path in files:
         sid = path.stem
@@ -708,15 +723,23 @@ def collect(ctx: Context) -> Snapshot:
         total["all_models"].update(s["all_models"])
         total["model_tokens"].update(s["model_tokens"])
     hit_rate = 100 * total["hit"] / total["prompt"] if total["prompt"] else 0.0
+    # 兼容字段：当日视图直接引用按日留档里的今天，不再单独维护一份
+    today_hourly = hourly_by_day.get(today, {})
+    today_hourly_by_session = {sid: days[today] for sid, days in hourly_by_session_day.items()
+                               if today in days}
+    today_all_hourly = {sid: days[today]
+                        for sid, days in all_hourly_by_session_day.items() if today in days}
     return Snapshot(
         rows=rows, total=total, excluded=excluded, files=len(files),
         usage_records=usage_records, read_errors=read_errors,
         elapsed=time.perf_counter() - started,
         scanned_at=time.time(), hit_rate=hit_rate,
         daily_total=daily_total, daily_by_session=daily_by_session,
-        today=today, hourly_total=hourly_total, hourly_by_session=hourly_by_session,
+        today=today, hourly_total=today_hourly, hourly_by_session=today_hourly_by_session,
+        hourly_total_by_day=hourly_by_day, hourly_by_session_day=hourly_by_session_day,
         subagents=subagents, sub_daily=sub_daily, sub_files=sub_files,
-        all_daily_by_session=all_daily, all_hourly_by_session=all_hourly,
+        all_daily_by_session=all_daily, all_hourly_by_session=today_all_hourly,
+        all_hourly_by_session_day=all_hourly_by_session_day,
     )
 
 
@@ -944,6 +967,10 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
             "daily": snap.daily_total,
             "today": snap.today,
             "hourly_today": snap.hourly_total,
+            "hourly_by_day": {
+                day: {str(hour): bucket for hour, bucket in sorted(hours.items())}
+                for day, hours in sorted(snap.hourly_total_by_day.items())
+            },
             "sessions": [
                 {**{k: v for k, v in s.items()
                     if k not in ("models", "all_models", "model_tokens")},

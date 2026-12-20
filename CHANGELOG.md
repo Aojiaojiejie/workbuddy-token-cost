@@ -3,6 +3,28 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [5.5.0] - 2026-12-21
+
+### Added
+
+- **任意单日分时视图**：在日期范围选择器中选中任意单日（含历史日期，或 `--since`/`--until`
+  为同一天）时，主看板主图自动切换为该日 00:00–23:59 的 24 小时柱状图，指标切换、配色、
+  坐标轴、悬停气泡、金额口径与「今天」维度完全一致；多日区间与「全部」仍按天/周/月/年展示。
+- **全量分时留档**（`Snapshot.hourly_total_by_day` / `hourly_by_session_day` /
+  `all_hourly_by_session_day`）：扫描时为每个自然日保留小时桶，单日视图直接读取，无需重扫；
+  当天视图字段 `hourly_total` / `hourly_by_session` / `all_hourly_by_session` 继续保留并
+  引用当日留档，保持兼容。
+- 任务详情窗口同步支持单日分时：主图、请求/Tokens 子图、`分时明细` 表、KPI 平均值与子 agent
+  明细全部按该日 24 小时口径计算；明细/子 agent 切换标签在单日时显示「分时明细」。
+- 导出 JSON 新增 `hourly_by_day`（按自然日、24 小时桶，小时键为字符串），单日导出即含该日
+  完整分时数据；`hourly_today` 保留。
+
+### Changed
+
+- 区间提示与明细标题在单日时标注「按小时」：工具栏当前区间提示、日期范围按钮悬停、日历弹层
+  摘要「共 1 天 · 按小时」、任务表提示与详情窗口区间提示同步更新。
+- 版本号 5.5.0（`VERSION`、`pyproject.toml`、`version_info.txt`、安装器与文档同步）。
+
 ## [5.4.0] - 2026-12-19
 
 ### Added

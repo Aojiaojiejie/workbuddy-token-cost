@@ -206,13 +206,16 @@ def _ts(day: date, hour: int = 10, minute: int = 0) -> int:
 
 
 def _usage(ts_ms: int, mid: str, *, model: str = "deepseek-v4.1-flash",
-           prompt: int = 1000, hit: int = 800, out: int = 100, credit=None) -> dict:
+           prompt: int = 1000, hit: int = 800, out: int = 100, credit=None,
+           request_model_id: str = "") -> dict:
     raw = {"prompt_tokens": prompt, "prompt_cache_hit_tokens": hit,
            "prompt_cache_miss_tokens": prompt - hit, "completion_tokens": out}
     if credit is not None:
         raw["credit"] = credit
-    return {"timestamp": ts_ms, "id": mid,
-            "providerData": {"model": model, "messageId": mid, "rawUsage": raw}}
+    pd = {"model": model, "messageId": mid, "rawUsage": raw}
+    if request_model_id:
+        pd["requestModelId"] = request_model_id
+    return {"timestamp": ts_ms, "id": mid, "providerData": pd}
 
 
 def _teammate(name: str) -> dict:
@@ -367,13 +370,19 @@ def test_main_window_custom_range_and_detail(qapp, tmp_path):
         assert dlg.tbl.item(0, 2).text() == "1"
         assert "1 个" in dlg.sub_note.text()
 
+        # 自定义单日为单日视图：按小时加载，详情窗口同样按小时
         dlg.apply_custom_range(d2, d2)
         qapp.processEvents()
         assert dlg.range_key == "custom"
-        assert len(dlg._source()[1]) == 1
+        buckets2, keys2, hourly2, day2 = dlg._source()
+        assert hourly2 is True and keys2 == list(range(24)) and day2 == d2.isoformat()
         alpha_d2 = core.collect(replace(win.ctx, args=copy.copy(win.ctx.args),
                                         since=d2, until=d2))
-        assert dlg.main_total.text() == gui_app.fmt_money(alpha_d2.total["cost"])
+        alpha_d2_row = next(r for r in alpha_d2.rows if r["sid"] == "alpha")
+        assert gui_app.sum_buckets(buckets2, keys2)["requests"] == alpha_d2_row["requests"]
+        assert dlg.main_total.text() == gui_app.fmt_money(alpha_d2_row["cost"])
+        assert dlg.detail_table_title.text() == "分时明细"
+        assert dlg.range_meta.text() == f"· 按小时（{d2:%m-%d}）"
 
         # 回到预设区间后，自定义高亮取消
         win.on_range_changed("7d")
@@ -580,10 +589,17 @@ def test_all_range_export_has_no_bounds_and_detail_single_today(qapp, tmp_path):
         assert len(payload["sessions"]) == 1
         assert payload["total"]["requests"] == 2
 
-        # 自定义范围为今天单日时按天加载（不走 hourly），详情窗口同样按天
+        # 自定义范围为今天单日时与「今天」维度一致按小时加载，详情窗口同样按小时
         win.apply_custom_range(today, today)
         qapp.processEvents()
-        assert win._range_source(win.last_snap)[3] is False
+        truth_today = core.collect(replace(win.ctx, args=copy.copy(win.ctx.args),
+                                           since=today, until=today))
+        total_map, _, keys, hourly = win._range_source(win.last_snap)
+        assert hourly is True and keys == list(range(24))
+        assert gui_app.sum_buckets(total_map, keys)["requests"] == 1
+        assert len(win.chart._points) == 24
+        assert win.chart_meta.text() == f"· 按小时（{today:%m-%d}）"
+        assert win.chart_total.text() == f"¥{truth_today.total['cost']:,.2f}"
         assert len(win.view_rows) == 1
         win.open_detail(win.view_rows[0])
         qapp.processEvents()
@@ -591,12 +607,13 @@ def test_all_range_export_has_no_bounds_and_detail_single_today(qapp, tmp_path):
         dlg.apply_custom_range(today, today)
         qapp.processEvents()
         assert dlg.range_key == "custom"
-        buckets, keys, hourly, _ = dlg._source()
-        assert not hourly and keys == [today.isoformat()]
+        buckets, keys, hourly, day_iso = dlg._source()
+        assert hourly is True and keys == list(range(24)) and day_iso == today.isoformat()
         assert gui_app.sum_buckets(buckets, keys)["requests"] == 1
-        assert buckets.get(today.isoformat(), {}).get("requests") == 1
-        assert dlg.main_total.text() == gui_app.fmt_money(
-            buckets[today.isoformat()]["cost"])
+        assert gui_app.sum_buckets(buckets, keys)["cost"] == pytest.approx(
+            truth_today.total["cost"])
+        assert dlg.main_total.text() == gui_app.fmt_money(truth_today.total["cost"])
+        assert len(dlg.main_chart._points) == 24
     finally:
         win.close()
         qapp.processEvents()
@@ -634,6 +651,361 @@ def test_closing_windows_closes_open_range_popup(qapp, tmp_path):
                 assert not p.isVisible()
             except RuntimeError:
                 pass  # deleteLater 已执行
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+# ---------------------------------------------------------------- 任意单日分时视图
+def test_single_day_iso_rules():
+    today = "2026-12-21"
+    d = date(2026, 12, 16)
+    assert gui_app.single_day_iso("today", None, None, today) == today
+    assert gui_app.single_day_iso("custom", d, d, today) == "2026-12-16"
+    assert gui_app.single_day_iso("custom", d, d + timedelta(days=1), today) == ""
+    assert gui_app.single_day_iso("custom", None, d, today) == ""
+    assert gui_app.single_day_iso("7d", d, d, today) == ""
+    assert gui_app.single_day_iso("all", d, d, today) == ""
+
+
+def test_popup_single_day_summary_mentions_hourly(qapp):
+    today = date(2026, 12, 19)
+    popup = gui_app.DateRangePopup(None, today, date(2026, 12, 5), date(2026, 12, 5))
+    try:
+        assert popup.days_lab.text() == "共 1 天 · 按小时"
+        assert "单日按小时" in popup.hint.text()
+        popup.pick_date(date(2026, 12, 6))
+        assert popup.selecting and popup.days_lab.text() == "共 1 天"
+        popup.set_hover(date(2026, 12, 8))
+        assert popup.days_lab.text() == "共 3 天"
+        popup.pick_date(date(2026, 12, 8))
+        assert not popup.selecting and popup.days_lab.text() == "共 3 天"
+        popup.pick_date(date(2026, 12, 9))
+        popup.pick_date(date(2026, 12, 9))
+        assert popup.days_lab.text() == "共 1 天 · 按小时"
+    finally:
+        popup.close()
+        popup.deleteLater()
+
+
+def _seed_hourly_day(root, today: date) -> date:
+    """构造历史单日 d 的分时数据：小时边界、同小时多条、子 agent、自付 API、未计费模型。"""
+    d = today - timedelta(days=5)
+    pdir = root / "projects" / "p"
+    _write_jsonl(pdir / "alpha.jsonl", [
+        {"type": "ai-title", "content": "Alpha 任务"},
+        _usage(_ts(d, 0, 0), "a0", prompt=1000, hit=800, out=100, credit=1.0),
+        _usage(_ts(d, 9, 5), "a1", prompt=2000, hit=1500, out=300, credit=2.0),
+        _usage(_ts(d, 9, 45), "a2", prompt=800, hit=400, out=200, credit=0.8),
+        _usage(_ts(d, 14, 10), "a3", prompt=1200, hit=1000, out=150, credit=1.2),
+        _usage(_ts(d, 23, 59), "a4", prompt=500, hit=500, out=50, credit=0.5),
+        _usage(_ts(d - timedelta(days=1), 10, 0), "x1", credit=9.0),
+    ])
+    _write_jsonl(pdir / "beta.jsonl", [
+        {"type": "ai-title", "content": "Beta 任务"},
+        _usage(_ts(d, 9, 20), "b1", model="deepseek-v4-flash", prompt=1000, hit=700,
+               out=120, credit=1.4),
+        _usage(_ts(d, 9, 30), "b2", model="glm-5.3-flash", prompt=4000, hit=0,
+               out=500, credit=3.0),
+        _usage(_ts(d, 15, 30), "b3", model="deepseek-flash", prompt=2000, hit=0,
+               out=1000, request_model_id="custom-local:deepseek-flash"),
+        _usage(_ts(d + timedelta(days=1), 8, 0), "n1", credit=8.0),
+    ])
+    _write_jsonl(pdir / "alpha" / "subagents" / "agent-grid.jsonl", [
+        _teammate("grid"),
+        _usage(_ts(d, 11, 20), "g1", prompt=1500, hit=1000, out=200, credit=1.5),
+        _usage(_ts(d - timedelta(days=1), 11, 20), "g2", prompt=1200, hit=1000,
+               out=100, credit=1.0),
+    ])
+    return d
+
+
+def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
+    today = datetime.now(core.CN_TZ).date()
+    root = tmp_path / "wb"
+    d = _seed_hourly_day(root, today)
+    day = d.isoformat()
+    opts = SimpleNamespace(root=str(root), title="", interval=3600.0, offline=True,
+                           topmost=False, detail="", range="30d", since="", until="")
+    win = gui_app.MainWindow(opts)
+    try:
+        win.resize(1280, 900)
+        assert wait_until(qapp, lambda: win.last_snap is not None)
+        win.apply_custom_range(d, d)
+        qapp.processEvents()
+        snap = win.last_snap
+
+        total_map, _, keys, hourly = win._range_source(snap)
+        assert hourly is True and keys == list(range(24))
+        assert set(total_map) == {0, 9, 11, 14, 15, 23}
+        assert gui_app.single_day_iso("custom", d, d, snap.today) == day
+
+        # 与核心层 --since/--until 单独采集的结果逐项对齐（只含 d 当天）
+        truth = core.collect(replace(win.ctx, args=copy.copy(win.ctx.args),
+                                     since=d, until=d))
+        got = {r["sid"]: r for r in win.rows}
+        assert set(got) == {r["sid"] for r in truth.rows} == {"alpha", "beta"}
+        for r in truth.rows:
+            g = got[r["sid"]]
+            assert g["requests"] == r["requests"]
+            assert g["total"] == r["total"]
+            assert g["cost"] == pytest.approx(r["cost"])
+            assert g["cost_wb"] == pytest.approx(r["cost_wb"])
+            assert g["credit"] == pytest.approx(r["credit"])
+            assert g["all_requests"] == r["all_requests"]
+
+        # 主图：24 根小时柱、轴标签/悬停标题与今日维度同格式、金额与 KPI 一致
+        assert win.chart_title.text() == "消费金额（CNY）"
+        assert win.chart_meta.text() == f"· 按小时（{d:%m-%d}）"
+        pts = win.chart._points
+        assert len(pts) == 24
+        assert [p["label"] for p in pts[:3]] == ["00:00", "01:00", "02:00"]
+        assert pts[23]["label"] == "23:00"
+        assert pts[9]["tip"] == f"{day} 09:00"
+        assert pts[0]["value"] == pytest.approx(snap.hourly_total_by_day[day][0]["cost"])
+        assert pts[9]["value"] == pytest.approx(snap.hourly_total_by_day[day][9]["cost"])
+        assert {i for i, p in enumerate(pts) if p["value"] > 0} == {0, 9, 11, 14, 15, 23}
+        assert sum(p["value"] for p in pts) == pytest.approx(truth.total["cost"])
+        assert win.chart_total.text() == f"¥{truth.total['cost']:,.2f}"
+        assert gui_app.fmt_money(truth.total["cost"]) in win.kpi_cost.value.text()
+        assert win.chart._color.name().lower() == gui_app.ORANGE.lower()
+        assert win.chart._style == "bar"
+        assert win.range_note.text().endswith("1 天 · 按小时")
+        assert "按小时" in win.table_hint.text()
+
+        # 子 agent 精确到该日（仅 11:00 那次，不含前一天）
+        alpha = got["alpha"]
+        assert alpha["sub_in_range"] == 1
+        assert alpha["sub_requests"] == 1 and alpha["sub_tokens"] == 1700
+        assert alpha["_subs"][0]["title"] == "grid"
+        assert alpha["sub_cost"] == pytest.approx(alpha["_subs"][0]["cost"])
+
+        # 四个指标都保持 24 小时点，合计与核心层一致
+        metric_expect = {
+            "requests": truth.total["requests"],
+            "tokens": truth.total["total"],
+            "credits": truth.total["credit"],
+        }
+        for key, expected in metric_expect.items():
+            win.metric_seg.set_value(key)
+            win.on_metric_changed(key)
+            qapp.processEvents()
+            assert win.chart_meta.text() == f"· 按小时（{d:%m-%d}）"
+            assert len(win.chart._points) == 24
+            assert sum(p["value"] for p in win.chart._points) == pytest.approx(expected)
+            color, style = gui_app.METRIC_STYLE[key]
+            assert win.chart._style == style
+            assert win.chart._color.name().lower() == color.lower()
+            assert win.chart_title.text() == win._metric_meta()[0]
+            if key == "credits":
+                assert "1 条无积分记录" in win.chart._points[15]["tip"]
+        win.metric_seg.set_value("cost")
+        win.on_metric_changed("cost")
+        qapp.processEvents()
+
+        # 金额口径：仅平台调用时只算 cost_wb，小时柱合计同步
+        win.toggle_cost_scope()
+        qapp.processEvents()
+        assert win.scope_btn.text() == "仅 WB"
+        assert sum(p["value"] for p in win.chart._points) == pytest.approx(
+            truth.total["cost_wb"])
+        assert win.chart_total.text() == f"¥{truth.total['cost_wb']:,.2f}"
+        win.toggle_cost_scope()
+        qapp.processEvents()
+        assert win.scope_btn.text() == "全部调用"
+
+        # 与「今天」维度界面一致：同指标下颜色、样式、标题、24 点与轴标签格式相同
+        win.metric_seg.set_value("tokens")
+        win.on_metric_changed("tokens")
+        qapp.processEvents()
+        single_style = (win.chart._color.name(), win.chart._style, win.chart_title.text(),
+                        [p["label"] for p in win.chart._points])
+        win.on_range_changed("today")
+        qapp.processEvents()
+        assert win._range_source(win.last_snap)[3] is True
+        assert (win.chart._color.name(), win.chart._style, win.chart_title.text(),
+                [p["label"] for p in win.chart._points]) == single_style
+        assert win.chart_meta.text() == f"· 按小时（{today:%m-%d}）"
+        win.metric_seg.set_value("cost")
+        win.on_metric_changed("cost")
+        qapp.processEvents()
+        win.apply_custom_range(d, d)
+        qapp.processEvents()
+
+        # 导出 JSON：单日导出携带该日分时桶，且合计与日桶一致
+        out_json = tmp_path / "single-day.json"
+        msgs = win.export_to("json", str(out_json))
+        assert msgs and msgs[0].startswith("JSON ->")
+        payload = json.loads(out_json.read_text(encoding="utf-8"))
+        assert payload["since"] == day and payload["until"] == day
+        assert list(payload["hourly_by_day"]) == [day]
+        hours = payload["hourly_by_day"][day]
+        assert sorted(hours, key=int) == ["0", "9", "11", "14", "15", "23"]
+        assert sum(h["cost"] for h in hours.values()) == pytest.approx(truth.total["cost"])
+        assert sum(h["requests"] for h in hours.values()) == truth.total["requests"]
+        assert hours["9"]["requests"] == 3
+
+        # 详情窗口继承单日：主图/子图/明细均按小时
+        win.open_detail(alpha)
+        qapp.processEvents()
+        dlg = win.details["alpha"]
+        assert dlg.range_key == "custom"
+        assert (dlg.custom_start, dlg.custom_end) == (d, d)
+        buckets, dkeys, dhourly, day_iso = dlg._source()
+        assert dhourly is True and dkeys == list(range(24)) and day_iso == day
+        assert sorted(buckets) == [0, 9, 11, 14, 23]          # 11:00 含子 agent 的 1 次请求
+        alpha_truth = next(r for r in truth.rows if r["sid"] == "alpha")
+        assert gui_app.sum_buckets(buckets, dkeys)["requests"] == alpha_truth["requests"]
+        assert dlg.main_total.text() == gui_app.fmt_money(alpha_truth["cost"])
+        assert dlg.range_meta.text() == f"· 按小时（{d:%m-%d}）"
+        assert len(dlg.main_chart._points) == 24
+        assert len(dlg.req_chart._points) == 24 and len(dlg.tok_chart._points) == 24
+        assert dlg.main_chart._points[9]["value"] == pytest.approx(
+            buckets[9]["cost"])
+        assert dlg.detail_table_title.text() == "明细"        # 有子 agent 时可切换明细/子 agent
+        assert dlg.mode_seg._buttons[0].text() == "分时明细"
+        assert dlg.tbl.rowCount() == 5
+        assert [dlg.tbl.item(i, 0).text() for i in range(5)] == [
+            f"{day} 23:00", f"{day} 14:00", f"{day} 11:00",
+            f"{day} 09:00", f"{day} 00:00"]
+        assert dlg.tbl.item(3, 1).text() == "2"      # 09:00 两条合并
+        assert dlg.tbl.item(2, 1).text() == "1"      # 11:00 子 agent 请求
+        assert not dlg.mode_seg.isHidden()
+        dlg.mode_seg.set_value("agents")
+        dlg._on_mode("agents")
+        qapp.processEvents()
+        assert dlg.tbl.rowCount() == 1
+        assert dlg.tbl.item(0, 0).text() == "grid"
+        assert dlg.tbl.item(0, 2).text() == "1"
+        assert "1 个" in dlg.sub_note.text()
+
+        # 详情窗口独立改选另一单日：仍按小时，金额与核心层对齐
+        prev = d - timedelta(days=1)
+        dlg.mode_seg.set_value("daily")
+        dlg._on_mode("daily")
+        dlg.apply_custom_range(prev, prev)
+        qapp.processEvents()
+        bprev, kprev, hprev, dayprev = dlg._source()
+        assert hprev is True and kprev == list(range(24)) and dayprev == prev.isoformat()
+        assert sorted(bprev) == [10, 11]
+        truth_prev = core.collect(replace(win.ctx, args=copy.copy(win.ctx.args),
+                                          since=prev, until=prev))
+        assert dlg.main_total.text() == gui_app.fmt_money(truth_prev.total["cost"])
+        assert [dlg.tbl.item(i, 0).text() for i in range(dlg.tbl.rowCount())] == [
+            f"{prev.isoformat()} 11:00", f"{prev.isoformat()} 10:00"]
+        assert dlg.mode_seg._buttons[0].text() == "分时明细"
+
+        # 详情窗口改回多日区间：恢复按天与「逐日明细」标签
+        dlg.apply_custom_range(prev, d)
+        qapp.processEvents()
+        assert dlg._source()[2] is False
+        assert dlg.mode_seg._buttons[0].text() == "逐日明细"
+        assert "按天" in dlg.range_meta.text()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_single_day_empty_multi_day_and_startup_bounds(qapp, tmp_path):
+    today = datetime.now(core.CN_TZ).date()
+    root = tmp_path / "wb"
+    d = _seed_hourly_day(root, today)
+    empty = d - timedelta(days=10)
+    opts = SimpleNamespace(root=str(root), title="", interval=3600.0, offline=True,
+                           topmost=False, detail="", range="30d", since="", until="")
+    win = gui_app.MainWindow(opts)
+    try:
+        win.resize(1280, 900)
+        assert wait_until(qapp, lambda: win.last_snap is not None)
+
+        # 选中没有数据的单日：仍按小时，24 个零点（图表走空状态），表格为空
+        win.apply_custom_range(empty, empty)
+        qapp.processEvents()
+        assert win._range_source(win.last_snap)[3] is True
+        assert win.chart_meta.text() == f"· 按小时（{empty:%m-%d}）"
+        assert len(win.chart._points) == 24
+        assert all(p["value"] == 0 for p in win.chart._points)
+        assert win.chart_total.text() == "¥0.00"
+        assert win.view_rows == [] and win.table.rowCount() == 0
+        assert win.range_btn.text() == f"{empty:%Y-%m-%d} → {empty:%Y-%m-%d}"
+        assert win.range_btn.property("custom") is True
+        assert win.range_note.text().endswith("1 天 · 按小时")
+
+        # 多日区间仍按天展示，不出现「按小时」
+        win.apply_custom_range(d - timedelta(days=1), d)
+        qapp.processEvents()
+        assert win._range_source(win.last_snap)[3] is False
+        assert len(win.chart._points) == 2
+        assert "按天" in win.chart_meta.text() and "2 天" in win.chart_meta.text()
+        assert win.range_note.text().endswith("2 天")
+        assert "按小时" not in win.range_note.text()
+        assert "按小时" not in win.table_hint.text()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+    # --since/--until 同一天启动：直接进入该日分时视图
+    opts2 = SimpleNamespace(root=str(root), title="", interval=3600.0, offline=True,
+                            topmost=False, detail="", range="today",
+                            since=d.isoformat(), until=d.isoformat())
+    win2 = gui_app.MainWindow(opts2)
+    try:
+        win2.resize(1280, 900)
+        assert wait_until(qapp, lambda: win2.last_snap is not None)
+        assert win2.range_key == "custom"
+        assert (win2.custom_start, win2.custom_end) == (d, d)
+        assert win2._range_source(win2.last_snap)[3] is True
+        assert win2.chart_meta.text() == f"· 按小时（{d:%m-%d}）"
+        assert len(win2.chart._points) == 24
+        assert sum(p["value"] for p in win2.chart._points) > 0
+    finally:
+        win2.close()
+        qapp.processEvents()
+
+
+def test_single_day_detail_unbilled_only_session(qapp, tmp_path):
+    """单日只有未计费模型（仅有积分）时：主图走空状态，明细按小时展示积分。"""
+    today = datetime.now(core.CN_TZ).date()
+    d = today - timedelta(days=4)
+    root = tmp_path / "wb"
+    _write_jsonl(root / "projects" / "p" / "gamma.jsonl", [
+        {"type": "ai-title", "content": "Gamma 任务"},
+        _usage(_ts(d, 13, 0), "g1", model="glm-5.3-flash", prompt=4000, hit=0,
+               out=500, credit=2.5),
+    ])
+    opts = SimpleNamespace(root=str(root), title="", interval=3600.0, offline=True,
+                           topmost=False, detail="", range="30d", since="", until="")
+    win = gui_app.MainWindow(opts)
+    try:
+        win.resize(1280, 900)
+        assert wait_until(qapp, lambda: win.last_snap is not None)
+        win.apply_custom_range(d, d)
+        qapp.processEvents()
+        snap = win.last_snap
+        assert win._range_source(snap)[3] is True
+        assert len(win.chart._points) == 24
+        assert all(p["value"] == 0 for p in win.chart._points)
+        assert win.chart_total.text() == "¥0.00"
+        assert len(win.view_rows) == 1
+        row = win.view_rows[0]
+        assert row["requests"] == 0 and row["credit"] == pytest.approx(2.5)
+        assert "2.5" in win.kpi_credit.value.text()
+
+        win.open_detail(row)
+        qapp.processEvents()
+        dlg = win.details["gamma"]
+        assert dlg.range_key == "custom" and (dlg.custom_start, dlg.custom_end) == (d, d)
+        buckets, keys, hourly, day_iso = dlg._source()
+        assert hourly and keys == list(range(24)) and day_iso == d.isoformat()
+        assert buckets == {}
+        assert dlg.main_total.text() == "¥0.00"
+        assert "未计费模型" in dlg.main_chart._empty
+        assert len(dlg.main_chart._points) == 24
+        assert dlg.tbl.rowCount() == 1
+        assert dlg.tbl.item(0, 0).text() == f"{d.isoformat()} 13:00"
+        assert dlg.tbl.item(0, 5).text() == "2.5"
+        assert "2.5" in dlg.k_credit.value.text()
+        assert dlg.mode_seg.isHidden()
     finally:
         win.close()
         qapp.processEvents()

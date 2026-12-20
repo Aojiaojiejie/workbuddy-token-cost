@@ -588,3 +588,104 @@ def test_concurrent_collect_is_thread_safe(tmp_path):
         t.join(timeout=30)
     assert not errors
     assert totals and set(totals) == {120}
+
+
+# ---------------------------------------------------------------- 任意自然日分时留档
+def _hourly_sum(hours: dict, field: str):
+    return sum(slot.get(field, 0) for slot in hours.values())
+
+
+def test_collect_archives_hourly_for_every_day(tmp_path):
+    ctx = make_ctx(tmp_path)
+    now = datetime.now(CN)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 11, 10, 15), "a1", prompt=1000, hit=800, out=100, credit=1.0),
+        usage(ts(2026, 11, 11, 10, 45), "a2", prompt=2000, hit=1000, out=500, credit=2.0),
+        usage(ts(2026, 11, 11, 20, 5), "a3", model="deepseek-flash", prompt=300,
+              hit=0, out=200, request_model_id="custom-local:deepseek-flash"),
+        usage(ts(2026, 11, 11, 22, 10), "a4", model="glm-5.3-flash", prompt=400, credit=3.0),
+        usage(ts(2026, 11, 12, 9, 30), "a5", prompt=1500, hit=1000, out=200, credit=1.5),
+        usage(int(now.timestamp() * 1000), "a6", prompt=700, hit=500, out=70, credit=0.7),
+    ])
+    write_session(ctx.root, "s2", [
+        usage(ts(2026, 11, 12, 9, 30), "b1", model="deepseek-v4-flash", credit=0.4),
+        usage(ts(2026, 11, 12, 9, 59), "b2", prompt=900, hit=600, out=90),
+    ])
+    snap = core.collect(ctx)
+
+    day1, day2 = "2026-11-11", "2026-11-12"
+    assert set(snap.hourly_total_by_day) == {day1, day2, snap.today}
+    assert sorted(snap.hourly_total_by_day[day1]) == [10, 20, 22]
+    assert sorted(snap.hourly_total_by_day[day2]) == [9]
+
+    fields = ("requests", "prompt", "hit", "miss", "output", "total", "cost",
+              "cost_wb", "tokens_wb", "peak", "offpeak", "credit", "credit_recs", "no_credit")
+    for day, day_bucket in snap.daily_total.items():
+        for field in fields:
+            assert _hourly_sum(snap.hourly_total_by_day[day], field) == pytest.approx(
+                day_bucket[field]), (day, field)
+
+    # 10:00 小时桶合并两条记录
+    h10 = snap.hourly_total_by_day[day1][10]
+    assert h10["requests"] == 2 and h10["prompt"] == 3000
+    # 未计费模型的积分仍进入 22:00 小时桶（与日桶口径一致）
+    h22 = snap.hourly_total_by_day[day1][22]
+    assert h22["credit"] == pytest.approx(3.0) and h22["requests"] == 0
+    # 自付 API（custom-local）只计 cost，不计 cost_wb，且无积分记录
+    h20 = snap.hourly_total_by_day[day1][20]
+    assert h20["cost"] > 0 and h20["cost_wb"] == 0.0 and h20["no_credit"] == 1
+
+    # 会话级小时桶与日桶逐项一致
+    for sid, days in snap.daily_by_session.items():
+        for day, day_bucket in days.items():
+            hours = snap.hourly_by_session_day[sid][day]
+            for field in ("requests", "prompt", "hit", "miss", "output", "total",
+                          "cost", "cost_wb", "tokens_wb", "peak", "offpeak"):
+                assert _hourly_sum(hours, field) == pytest.approx(
+                    day_bucket[field]), (sid, day, field)
+
+    # 全模型小时留档与 all_daily 一致（含未计费模型与积分）
+    for sid, days in snap.all_daily_by_session.items():
+        for day, slot in days.items():
+            hours = snap.all_hourly_by_session_day[sid][day]
+            for field in ("requests", "tokens", "credit", "credit_recs", "no_credit"):
+                assert _hourly_sum(hours, field) == pytest.approx(slot[field]), (sid, day, field)
+
+    # 兼容字段：当日视图直接引用按日留档里的今天
+    assert snap.hourly_total == snap.hourly_total_by_day[snap.today]
+    assert set(snap.hourly_by_session) == {
+        sid for sid, days in snap.hourly_by_session_day.items() if snap.today in days}
+    assert set(snap.all_hourly_by_session) == {
+        sid for sid, days in snap.all_hourly_by_session_day.items() if snap.today in days}
+
+    # 导出 JSON 带按日分时桶，小时键为字符串且与日桶合计一致
+    ctx.args.json = str(tmp_path / "hours.json")
+    core.export_files(ctx, snap, quiet=True)
+    payload = json.loads((tmp_path / "hours.json").read_text(encoding="utf-8"))
+    assert set(payload["hourly_today"]) == set(payload["hourly_by_day"][snap.today])
+    assert payload["hourly_today"] == payload["hourly_by_day"][snap.today]
+    assert sorted(payload["hourly_by_day"][day1]) == ["10", "20", "22"]
+    assert sum(h["cost"] for h in payload["hourly_by_day"][day1].values()) == pytest.approx(
+        payload["daily"][day1]["cost"])
+
+
+def test_collect_hourly_archive_respects_range_filter(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write_session(ctx.root, "s1", [
+        usage(ts(2026, 11, 11, 10, 0), "m1"),
+        usage(ts(2026, 11, 12, 9, 0), "m2", credit=1.0),
+        usage(ts(2026, 11, 12, 21, 0), "m3", credit=2.0),
+    ])
+    ctx.since = ctx.until = date(2026, 11, 12)
+    snap = core.collect(ctx)
+    assert set(snap.hourly_total_by_day) == {"2026-11-12"}
+    assert sorted(snap.hourly_total_by_day["2026-11-12"]) == [9, 21]
+    assert set(snap.hourly_by_session_day) == {"s1"}
+    assert sorted(snap.hourly_by_session_day["s1"]["2026-11-12"]) == [9, 21]
+
+    ctx.args.json = str(tmp_path / "range_hours.json")
+    core.export_files(ctx, snap, quiet=True)
+    payload = json.loads((tmp_path / "range_hours.json").read_text(encoding="utf-8"))
+    assert list(payload["hourly_by_day"]) == ["2026-11-12"]
+    assert list(payload["hourly_by_day"]["2026-11-12"]) == ["9", "21"]
+    assert sum(h["requests"] for h in payload["hourly_by_day"]["2026-11-12"].values()) == 2

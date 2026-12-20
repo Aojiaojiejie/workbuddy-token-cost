@@ -501,6 +501,32 @@ def clamp_range(start: date, end: date, today: date,
     return s, e
 
 
+def single_day_iso(range_key: str, custom_start: date | None, custom_end: date | None,
+                   today_iso: str) -> str:
+    """当前时间维度是否聚焦一个自然日：今天预设或自定义单日。
+
+    是则返回该日 YYYY-MM-DD（分时图与分时明细的日期），否则返回空串。
+    """
+    if range_key == "today":
+        return today_iso
+    if (range_key == "custom" and custom_start is not None and custom_end is not None
+            and custom_start == custom_end):
+        return custom_start.isoformat()
+    return ""
+
+
+def hourly_view(snap, day: str):
+    """取某个自然日的分时映射：(全局小时桶, sid->小时桶, sid->全模型小时桶)。"""
+    total = (getattr(snap, "hourly_total_by_day", None) or {}).get(day, {})
+    by_sid = {sid: days[day]
+              for sid, days in (getattr(snap, "hourly_by_session_day", None) or {}).items()
+              if day in days}
+    all_by_sid = {sid: days[day]
+                  for sid, days in (getattr(snap, "all_hourly_by_session_day", None) or {}).items()
+                  if day in days}
+    return total, by_sid, all_by_sid
+
+
 CHART_MAX_POINTS = 120
 CHART_UNIT_TEXT = {"hour": "按小时", "day": "按天", "week": "按周",
                    "month": "按月", "year": "按年"}
@@ -1304,11 +1330,16 @@ class DateRangePopup(QFrame):
         s, e = self._visible_range()
         self.start_lab.setText(s.isoformat() if s else "—")
         self.end_lab.setText(e.isoformat() if e else "—")
-        self.days_lab.setText(f"共 {(e - s).days + 1} 天" if s and e else "")
+        days_text = ""
+        if s and e:
+            days_text = f"共 {(e - s).days + 1} 天"
+            if s == e and not self.selecting:
+                days_text += " · 按小时"
+        self.days_lab.setText(days_text)
         if self.selecting:
             self.hint.setText("请选择结束日期（再次点击同一天即为单日）")
         else:
-            self.hint.setText("点击日历选择起止日期 · Enter 应用 / Esc 取消")
+            self.hint.setText("点击日历选择起止日期 · 单日按小时展示 · Enter 应用 / Esc 取消")
         self.hint.setProperty("selecting", self.selecting)
         self.hint.style().unpolish(self.hint)
         self.hint.style().polish(self.hint)
@@ -2137,16 +2168,19 @@ class MainWindow(QWidget):
             s, e = self._effective_range(snap) if snap else (today, today)
             self.range_btn.set_state("日期范围", False)
         days = (e - s).days + 1
+        hourly_day = single_day_iso(self.range_key, self.custom_start, self.custom_end,
+                                    snap.today) if snap else ""
         empty_all = bool(snap and self.range_key == "all"
                          and not snap.daily_total and not snap.all_daily_by_session)
         if empty_all:
             self.range_note.setText("当前暂无用量数据")
             self.range_btn.setToolTip("当前暂无用量数据\n点击打开日历选择任意日期范围")
         else:
+            suffix = " · 按小时" if hourly_day else ""
             self.range_note.setText(
-                f"当前区间 {s:%Y-%m-%d} → {e:%Y-%m-%d} · {days} 天" if snap else "")
+                f"当前区间 {s:%Y-%m-%d} → {e:%Y-%m-%d} · {days} 天{suffix}" if snap else "")
             self.range_btn.setToolTip(
-                f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天）\n"
+                f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天{suffix}）\n"
                 "点击打开日历选择任意日期范围")
 
     def open_range_popup(self):
@@ -2198,8 +2232,9 @@ class MainWindow(QWidget):
         self._sync_range_controls()
         if self.last_snap:
             self.on_snapshot((self.last_snap, self.scanner.round_no), keep_prev=True)
+        unit = "，按小时展示" if start == end else ""
         self.toast(f"已切换日期范围：{start:%Y-%m-%d} → {end:%Y-%m-%d}"
-                   f"（{(end - start).days + 1} 天）", 4000)
+                   f"（{(end - start).days + 1} 天{unit}）", 4000)
 
     def on_metric_changed(self, key: str):
         self.metric_key = key
@@ -2271,10 +2306,16 @@ class MainWindow(QWidget):
             start = date.fromisoformat(days[0])
         return day_span(start, today)
 
+    def _hourly_day(self, snap) -> str:
+        """当前视图聚焦的单日（今天预设或自定义单日）；多日区间返回空串。"""
+        return single_day_iso(self.range_key, self.custom_start, self.custom_end, snap.today)
+
     def _range_source(self, snap):
         """返回 (总桶映射, 会话桶映射, keys, 是否按小时)。"""
-        if self.range_key == "today":
-            return snap.hourly_total, snap.hourly_by_session, list(range(24)), True
+        day = self._hourly_day(snap)
+        if day:
+            total, by_sid, _ = hourly_view(snap, day)
+            return total, by_sid, list(range(24)), True
         keys = self._day_keys(snap, self.range_key)
         return snap.daily_total, snap.daily_by_session, keys, False
 
@@ -2288,8 +2329,9 @@ class MainWindow(QWidget):
                 out.append(row)
             return out
         _, by_sid, keys, hourly = self._range_source(snap)
-        dates = [snap.today] if hourly else keys
-        all_map = snap.all_hourly_by_session if hourly else snap.all_daily_by_session
+        day = self._hourly_day(snap) if hourly else ""
+        dates = [day] if hourly else keys
+        all_map = hourly_view(snap, day)[2] if hourly else snap.all_daily_by_session
         out = []
         for s in snap.rows:
             sid = s["sid"]
@@ -2436,10 +2478,11 @@ class MainWindow(QWidget):
 
     def _refresh_chart(self, snap):
         total_map, _, keys, hourly = self._range_source(snap)
+        day_iso = self._hourly_day(snap) if hourly else ""
         title, head_fmt, tip_fmt = self._metric_meta()
         self.chart_title.setText(title)
         pts, unit, ngroups = build_points(
-            total_map, keys, hourly, snap.today if hourly else "",
+            total_map, keys, hourly, day_iso,
             self._metric_value, credit_note=(self.metric_key == "credits"))
         agg = sum_buckets(total_map, keys)
         cost_value = agg["cost"] if self.cost_scope == "all" else agg["cost_wb"]
@@ -2447,7 +2490,7 @@ class MainWindow(QWidget):
                  "tokens": agg["total"], "credits": agg["credit"]}[self.metric_key]
         self.chart_total.setText(head_fmt(value))
         if hourly:
-            meta = f"· 按小时（{snap.today[5:]}）"
+            meta = f"· 按小时（{day_iso[5:]}）"
         else:
             meta = f"· {CHART_UNIT_TEXT[unit]} · {unit_span_text(unit, len(keys), ngroups)}"
         self.chart_meta.setText(meta)
@@ -2578,6 +2621,8 @@ class MainWindow(QWidget):
         self._sync_headers()
         other_n = sum(1 for s in rows if model_info(s, args)[1])
         hint = f"{len(rows)} 个任务 · {self._range_label()}"
+        if self.last_snap and self._hourly_day(self.last_snap):
+            hint += " · 按小时"
         if other_n:
             hint += f" · {other_n} 个含非 Flash 模型"
         sub_n = sum(int(s.get("sub_in_range", 0) or 0) for s in rows)
@@ -2966,8 +3011,9 @@ class DetailWindow(QDialog):
             s, e = self._effective_range() if self.snap else (today, today)
             self.range_btn.set_state("日期范围", False)
         days = (e - s).days + 1
+        suffix = "，按小时" if s == e else ""
         self.range_btn.setToolTip(
-            f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天）\n"
+            f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天{suffix}）\n"
             "点击打开日历选择该任务的任意日期范围")
 
     def open_range_popup(self):
@@ -3061,11 +3107,19 @@ class DetailWindow(QDialog):
         self.range_key = key
         self.range_seg.set_value(key)
 
+    def _hourly_day(self) -> str:
+        """当前视图聚焦的单日（今天预设或自定义单日）；多日区间返回空串。"""
+        snap = self.snap
+        if not snap:
+            return ""
+        return single_day_iso(self.range_key, self.custom_start, self.custom_end, snap.today)
+
     def _source(self):
         snap = self.snap
-        if self.range_key == "today":
-            return (snap.hourly_by_session.get(self.sid, {}),
-                    list(range(24)), True, snap.today)
+        day = self._hourly_day()
+        if day:
+            days = (getattr(snap, "hourly_by_session_day", None) or {}).get(self.sid) or {}
+            return days.get(day, {}), list(range(24)), True, day
         today = date.fromisoformat(snap.today)
         if self.range_key == "custom" and self.custom_start and self.custom_end:
             keys = day_span(self.custom_start, self.custom_end)
@@ -3086,9 +3140,12 @@ class DetailWindow(QDialog):
         self._sync_range_controls()
         buckets, keys, hourly, day_iso = self._source()
         agg = sum_buckets(buckets, keys)
-        all_map = (self.snap.all_hourly_by_session if hourly
-                   else self.snap.all_daily_by_session)
-        counts, toks = sum_all_models(all_map.get(self.sid, {}), keys)
+        if hourly:
+            all_sid_map = ((getattr(self.snap, "all_hourly_by_session_day", None) or {})
+                           .get(self.sid) or {}).get(day_iso, {})
+        else:
+            all_sid_map = self.snap.all_daily_by_session.get(self.sid, {})
+        counts, toks = sum_all_models(all_sid_map, keys)
         other_req = other_tok = 0
         if self.args:
             for m, n in counts.items():
@@ -3111,7 +3168,7 @@ class DetailWindow(QDialog):
         self.k_tokens.set_value(fmt_tokens(agg["total"]), "tokens", tok_sub)
         self.k_hit.set_value(f"{hit:.2f}%", "命中率",
                              f"命中 {fmt_tokens(agg['hit'])} · 未命中 {fmt_tokens(agg['miss'])}")
-        cr, cr_recs, cr_miss = sum_credits(all_map.get(self.sid, {}), keys)
+        cr, cr_recs, cr_miss = sum_credits(all_sid_map, keys)
         cr_sub = f"{self._range_label()}累计 · 平台扣减"
         if cr_miss:
             cr_sub += f" · {cr_miss:,} 条无记录"
@@ -3152,8 +3209,9 @@ class DetailWindow(QDialog):
         if self.range_key == "all":
             shown = list(self.snap.subagents.get(self.sid, []))
         else:
-            dates = [self.snap.today] if hourly else keys
+            dates = [day_iso] if hourly else keys
             shown = sub_stats_in_range(self.snap, self.sid, dates)
+        self.mode_seg.set_label("daily", "分时明细" if hourly else "逐日明细")
         self.mode_seg.setVisible(bool(shown))
         if shown:
             self.mode_seg.set_value(self.mode)
@@ -3165,7 +3223,7 @@ class DetailWindow(QDialog):
         if self.mode == "agents" and shown:
             self._fill_agents(shown)
         else:
-            self._fill_daily(buckets, keys, hourly, day_iso, counts, all_map.get(self.sid, {}))
+            self._fill_daily(buckets, keys, hourly, day_iso, counts, all_sid_map)
 
         if shown:
             field = "cost" if scope == "all" else "cost_wb"
