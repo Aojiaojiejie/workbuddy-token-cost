@@ -38,9 +38,15 @@ demo-data/
 # ---- Local snapshot / delivery artifacts ----
 # Snapshot folders record local drive paths and per-delivery notes; the repo
 # keeps neither. dist/SHA256SUMS.txt is produced by build.ps1 and stays ignored.
+/SNAPSHOT.md
 /SNAPSHOT_INFO.txt
 /SHA256SUMS.txt
+/docs/交付报告_*.md
 /docs/交付报告_*.html
+
+# Build-machine lock file: records an absolute local wheel path from the
+# authoring environment, so it stays in the snapshot folder only.
+/requirements-lock.txt
 
 # ---- Logs / temp ----
 *.log

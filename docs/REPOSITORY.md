@@ -22,7 +22,7 @@
 | 文档 | `README.md`、`CONTRIBUTING.md`、`SECURITY.md`、`CHANGELOG.md`、`docs/**` | 使用、贡献、安全、审计 |
 | 许可证 | `LICENSE` | MIT |
 | 资产 | `assets/app_icon.ico`、`app_icon_preview.png`、`icon_preview_sizes.png` | 体积小、构建必需 |
-| 文档截图 | `docs/images/dashboard.png`、`task-detail.png`、`dashboard-custom-range.png`、`date-range-picker.png` | **合成数据**截图 |
+| 文档截图 | `docs/images/dashboard.png`、`task-detail.png`、`dashboard-custom-range.png`、`date-range-picker.png`、`dashboard-single-day.png`、`date-range-picker-single-day.png`、`detail-single-day.png` | **合成数据**截图 |
 | CI/CD | `.github/workflows/ci.yml`、`release.yml` | 测试与发布 |
 | 仓库配置 | `.gitignore`、`.gitattributes` | 忽略规则与换行规范 |
 
@@ -38,7 +38,7 @@
 | `.venv/`、`venv/` | 虚拟环境 | 平台相关 |
 | `.pytest_cache/`、`.ruff_cache/`、`.mypy_cache/` | 工具缓存 | 可重建 |
 | `demo-data/` | 合成测试数据 | 可由 `scripts/make_demo_data.py` 重建 |
-| `SNAPSHOT_INFO.txt`、`SHA256SUMS.txt`、`docs/交付报告_*.html` | 本地快照/交付元数据 | 记录本机盘符路径与交付说明，不属于项目源码 |
+| `SNAPSHOT.md`、`SNAPSHOT_INFO.txt`、`SHA256SUMS.txt`、`requirements-lock.txt`、`docs/交付报告_*.md/.html` | 本地快照/交付元数据 | 记录本机盘符路径、交付说明或构建机环境锁，不属于项目源码 |
 | `token_cost_*.csv`、`token_cost_*.json`、`exports/` | 应用导出 | 可能含真实会话标题 |
 | `*.log`、`*.tmp` | 日志/临时文件 | 运行时产物 |
 | `.env`、`.env.*`、`*.pem`、`*.key` | 凭据 | 永不入库 |
@@ -55,6 +55,10 @@
 **`demo-data/`**：合成数据用于截图和手工测试，随机种子固定即可复现，不需要占用仓库体积。
 
 **导出文件**：CSV/JSON 含会话标题与费用明细，属于用户数据，不应由仓库托管。
+
+**快照元数据与交付报告**：`SNAPSHOT.md`、`SNAPSHOT_INFO.txt`、`SHA256SUMS.txt` 与
+`docs/交付报告_*` 记录本机盘符路径、桌面覆盖记录与交付过程，只留在快照目录；
+`requirements-lock.txt` 是构建机环境快照，含本机绝对 wheel 路径，也不入库。
 
 ## 五、分支、提交与发布约定
 
