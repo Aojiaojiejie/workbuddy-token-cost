@@ -48,7 +48,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "5.7.0"
+VERSION = "5.8.0"
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
 # 腾讯混元页面解压后约 4.8 MB；上限挡住异常超大响应，同时容纳该页
@@ -823,6 +823,9 @@ class Snapshot:
     model_hourly_by_session_day: dict = field(default_factory=dict)
     # 单模型下的子 agent 按日留档：模型 -> sid -> 子 agent 文件 stem -> 日期 -> new_sub_day 桶
     sub_model_daily: dict = field(default_factory=dict)
+    # 每日活动边界：日期 -> {first_ts, last_ts, requests, tokens}（全部记录，含未定价/本地），
+    # 供「使用报告」计算单日使用跨度、最早/最晚请求、连续使用天数等时间维度统计
+    day_bounds: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1008,6 +1011,7 @@ def collect(ctx: Context) -> Snapshot:
     model_hourly_by_day: dict[str, dict[str, dict[int, dict]]] = {}
     model_hourly_by_session_day: dict[str, dict[str, dict[str, dict[int, dict]]]] = {}
     sub_model_daily: dict[str, dict[str, dict[str, dict]]] = {}
+    day_bounds: dict[str, dict] = {}
     today = datetime.now(CN_TZ).date().isoformat()
     scanned: set[str] = set()
     # 一次 collect 内绑定同一份价表/端点，避免扫描中途 GUI 换价表造成半旧半新
@@ -1167,6 +1171,18 @@ def collect(ctx: Context) -> Snapshot:
                                   credit, peak)
                     model_add_all(msh, p_tok, hit, miss, out_tok, tokens, tok_key,
                                   credit, peak)
+                # 每日活动边界（含未定价/本地）：首末时间戳、请求数与 tokens
+                db = day_bounds.get(day)
+                if db is None:
+                    db = day_bounds[day] = {"first_ts": ts, "last_ts": ts,
+                                            "requests": 0, "tokens": 0}
+                if ts is not None:
+                    if ts < db["first_ts"]:
+                        db["first_ts"] = ts
+                    if ts > db["last_ts"]:
+                        db["last_ts"] = ts
+                db["requests"] += 1
+                db["tokens"] += tokens
             sd = None
             msd = None
             if sub_days is not None and day:
@@ -1382,6 +1398,7 @@ def collect(ctx: Context) -> Snapshot:
         model_hourly_by_day=model_hourly_by_day,
         model_hourly_by_session_day=model_hourly_by_session_day,
         sub_model_daily=sub_model_daily,
+        day_bounds=day_bounds,
     )
 
 

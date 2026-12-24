@@ -547,13 +547,31 @@ def test_price_window_aggregate_compare_and_custom_ranges(qapp, tmp_path):
         flash_row = next(r for r in rank if r["name"] == "flash")
         assert flash_row["selected"] is False
 
-        # 多模型对比：两条线 + 合并平均口径
+        # 单选模式：直接点另一个模型 → 切换为该模型（替换曲线，不叠加）
         pw._chips["deepseek-flash"].click()
         qapp.processEvents()
+        assert pw.selected_models == ["deepseek-flash"]
+        assert pw._chips["deepseek-flash"].isChecked()
+        assert not pw._chips["glm-5.3-flash"].isChecked()
+        assert [x["name"] for x in pw.main_chart._series] == ["flash"]
+        assert not pw.compare_btn.isChecked() and not pw.compare_mode
+        # 回到 glm 单选，点亮「比较」后再点其他模型 → 叠加对比
+        pw._chips["glm-5.3-flash"].click()
+        qapp.processEvents()
+        assert pw.selected_models == ["glm-5.3-flash"]
+        pw.compare_btn.click()
+        qapp.processEvents()
+        assert pw.compare_mode and pw.compare_btn.isChecked()
+        assert "比较模式" in pw.chip_note.text()
+        pw._chips["deepseek-flash"].click()
+        qapp.processEvents()
+        assert set(pw.selected_models) == {"deepseek-flash", "glm-5.3-flash"}
         names = [x["name"] for x in pw.main_chart._series]
         assert names == ["flash", "GLM-5.3 Flash"]
-        assert pw.main_chart._series[0]["color"] == gui_app.MODEL_PALETTE[0]
-        assert pw.main_chart._series[1]["color"] == gui_app.MODEL_PALETTE[1]
+        idx_flash = pw._eligible.index("deepseek-flash")
+        idx_glm = pw._eligible.index("glm-5.3-flash")
+        assert pw.main_chart._series[0]["color"] == gui_app.MODEL_PALETTE[idx_flash % len(gui_app.MODEL_PALETTE)]
+        assert pw.main_chart._series[1]["color"] == gui_app.MODEL_PALETTE[idx_glm % len(gui_app.MODEL_PALETTE)]
         flash_days = snap.model_daily_total["deepseek-flash"]
         flash_cw = sum(float((flash_days.get(k) or {}).get("cost_wb") or 0) for k in keys30)
         flash_cr = sum(float((flash_days.get(k) or {}).get("credit") or 0) for k in keys30)
@@ -565,11 +583,12 @@ def test_price_window_aggregate_compare_and_custom_ranges(qapp, tmp_path):
             else:
                 assert got == pytest.approx(want)
 
-        # 取消选择后回到全部模型汇总
+        # 比较模式里逐个取消选择：最后一个取消后回到全部模型，并自动退出比较模式
         pw._chips["deepseek-flash"].click()
         pw._chips["glm-5.3-flash"].click()
         qapp.processEvents()
         assert pw.selected_models == [] and pw._chips[""].isChecked()
+        assert not pw.compare_mode and not pw.compare_btn.isChecked()
         assert [s["name"] for s in pw.main_chart._series] == ["全部模型"]
 
         # 自定义日期范围（d1..d2，不含今天）
@@ -633,7 +652,7 @@ def test_price_window_aggregate_compare_and_custom_ranges(qapp, tmp_path):
 
         # 快照实时推送：筹码不重复、不丢选择，消失的模型被剔除
         pw.apply_custom_range(d1, d2)
-        pw._toggle_model("glm-5.3-flash")
+        pw._select_model("glm-5.3-flash")
         qapp.processEvents()
         chips_before = len(pw._chips)
         pw.selected_models = ["glm-5.3-flash", "ghost-model"]
@@ -643,14 +662,19 @@ def test_price_window_aggregate_compare_and_custom_ranges(qapp, tmp_path):
         assert pw.selected_models == ["glm-5.3-flash"]
         assert [s["name"] for s in pw.main_chart._series] == ["GLM-5.3 Flash"]
 
-        # 最多同时对比 6 个模型
+        # 最多同时对比 6 个模型（比较模式下第 7 个被拒绝并提示）
         old_elig, old_sel = pw._eligible, list(pw.selected_models)
+        pw.compare_mode = True
+        pw.compare_btn.setChecked(True)
         pw._eligible = [f"m{i}" for i in range(7)]
         pw.selected_models = [f"m{i}" for i in range(6)]
-        pw._toggle_model("m6")
+        pw._select_model("m6")
         assert "最多同时对比 6 个模型" in pw.chip_note.text()
         assert len(pw.selected_models) == 6
         pw._eligible, pw.selected_models = old_elig, old_sel
+        pw.compare_mode = False
+        pw.compare_btn.setChecked(False)
+        pw._update_chip_note()
 
         # 无快照时给出提示，不创建窗口
         win._price_window = None
@@ -714,11 +738,13 @@ def test_price_window_ships_with_closed_lifecycle(qapp, tmp_path):
 def test_gui_parser_options():
     """--shot-price / --shot-detail 参数可被解析（截图冒烟入口）。"""
     opts, _ = gui_app.build_parser().parse_known_args(
-        ["--shot-price", "p.png", "--shot-detail", "d.png", "--metric", "tokens"])
+        ["--shot-price", "p.png", "--shot-detail", "d.png", "--shot-report", "r.png",
+         "--metric", "tokens"])
     assert opts.shot_price == "p.png" and opts.shot_detail == "d.png"
+    assert opts.shot_report == "r.png"
     assert opts.metric == "tokens"
     defaults, _ = gui_app.build_parser().parse_known_args([])
-    assert defaults.shot_price == "" and defaults.range == "today"
+    assert defaults.shot_price == "" and defaults.shot_report == "" and defaults.range == "today"
 
 
 def test_chart_isolated_points_single_day_and_hover_mapping(qapp):
@@ -799,6 +825,7 @@ def test_price_window_no_eligible_models(qapp, tmp_path):
         assert pw is not None
         assert pw._eligible == [] and list(pw._chips) == [""]
         assert pw._chips[""].isChecked()
+        assert not pw.compare_btn.isEnabled()
         assert "不参与对比" in pw.chip_note.text()
         assert pw.hero_value.text() == "—"
         assert "没有平台积分" in pw.main_chart._empty
@@ -869,6 +896,16 @@ def test_estimate_mode_filter_and_price_exclusion(qapp, tmp_path):
         assert pw._eligible == ["deepseek-flash", "glm-5.3-flash"]
         assert "Hy4.1 Flash（未定价）" in pw.chip_note.text()
         assert "hy4.1-flash" not in pw._chips
+        # 估算模式下使用报告如实标注「含估算」，不把估算金额冒充真实价
+        pw.generate_usage_report()
+        qapp.processEvents()
+        rw_est = pw._report_window
+        assert rw_est is not None and rw_est.report["estimated_requests"] > 0
+        assert not rw_est.estimate_note.isHidden()
+        assert "含估算" in rw_est.estimate_note.text()
+        rw_est.close()
+        qapp.processEvents()
+        assert pw._report_window is None
         pw.close()
         qapp.processEvents()
     finally:
@@ -889,9 +926,11 @@ def test_duplicate_message_id_with_model_filter(tmp_path):
     full = core.collect(_ctx(root))
     assert full.total["requests"] == 1
     assert full.total["models"] == {"deepseek-v4.1-flash": 1}
+    assert full.day_bounds[today.isoformat()]["requests"] == 1  # 重复 id 只计一次
     glm = core.collect(_ctx(root, model_filter="glm-5.3-flash"))
     assert glm.total["requests"] == 1 and glm.total["credit"] == pytest.approx(9.0)
     assert glm.total["models"] == {"glm-5.3-flash": 1}
+    assert glm.day_bounds[today.isoformat()]["requests"] == 1  # 过滤保留后出现的同 id 记录
 
 
 def test_cli_model_filter_flag(tmp_path, capsys, monkeypatch):
@@ -917,6 +956,9 @@ def test_unpriced_model_filter_matches_gui_and_export(tmp_path):
     assert snap.total["requests"] == 2 and snap.total["total"] == 500_000
     assert snap.total["cost"] == 0 and snap.total["cost_wb"] == 0
     assert dict(snap.total["unpriced"]) == {"hy4.1-flash-free": 2}
+    # 过滤后的 day_bounds 也只统计该模型记录（与模型视图范围一致）
+    assert sum(b["requests"] for b in snap.day_bounds.values()) == 2
+    assert sum(b["tokens"] for b in snap.day_bounds.values()) == 500_000
     rows = {r["title"]: r for r in snap.rows}
     assert rows["混用模型任务"]["requests"] == 1 and rows["混用模型任务"]["total"] == 400_000
     assert rows["仅未定价任务"]["requests"] == 1 and rows["仅未定价任务"]["total"] == 100_000
@@ -979,6 +1021,539 @@ def test_price_window_mixed_days_without_any_valid_ratio(qapp, tmp_path):
         assert win._price_window is None
     finally:
         win.close()
+        qapp.processEvents()
+
+
+def test_day_bounds_and_usage_report_stats(tmp_path):
+    """day_bounds 留档与使用报告纯函数：各统计与快照原始数据逐一核对。"""
+    from dataclasses import replace
+
+    root = tmp_path / "wb"
+    info = _build_root(root)
+    today, d1, d2 = info["today"], info["d1"], info["d2"]
+    snap = core.collect(_ctx(root))
+    bounds = snap.day_bounds
+    assert set(bounds) == {d1.isoformat(), d2.isoformat(), today.isoformat()}
+    assert sum(b["requests"] for b in bounds.values()) == snap.usage_records == 11
+    assert all(b["first_ts"] <= b["last_ts"] for b in bounds.values())
+    all_tokens = sum(_sum(dm, dm.keys())["all_tokens"] for dm in snap.model_daily_total.values())
+    assert sum(b["tokens"] for b in bounds.values()) == all_tokens
+
+    keys = gui_app.day_span(d1, today)
+    rep = gui_app.build_usage_report(snap, keys)
+    tot = rep["totals"]
+    assert tot["days"] == 3 and tot["active_days"] == 3
+    assert tot["requests"] == sum(bounds[k]["requests"] for k in keys) == 11
+    assert tot["tokens"] == sum(bounds[k]["tokens"] for k in keys) == all_tokens
+    assert tot["credit"] == pytest.approx(sum(snap.daily_total[k]["credit"] for k in keys))
+    assert tot["cost_wb"] == pytest.approx(sum(snap.daily_total[k]["cost_wb"] for k in keys))
+    assert tot["tokens_local"] == 1_000_000
+    assert tot["avg_requests"] == pytest.approx(11 / 3)
+
+    # 模型偏好按全部记录请求数排序；四类冠军与模型表一致
+    reqs = {m: _sum(dm, dm.keys())["all_requests"] for m, dm in snap.model_daily_total.items()}
+    ordered = sorted(reqs.items(), key=lambda kv: (-kv[1], kv[0]))
+    assert [m["model"] for m in rep["models"]] == [m for m, _ in ordered]
+    assert rep["models"][0]["requests"] == max(reqs.values())
+    assert rep["leaders"]["requests"] == ordered[0][0]
+    assert rep["leaders"]["credit"] == "deepseek-flash"
+    assert rep["leaders"]["tokens"] == ordered[0][0]
+
+    # 单日之最与原始日桶一致
+    credits = {k: snap.daily_total[k]["credit"] for k in keys}
+    assert rep["peak_credit"]["day"] == max(credits, key=lambda k: credits[k])
+    assert rep["peak_credit"]["value"] == pytest.approx(max(credits.values()))
+    assert rep["low_credit"]["day"] == min(credits, key=lambda k: credits[k])
+    toks = {k: bounds[k]["tokens"] for k in keys}
+    assert rep["peak_tokens"]["day"] == max(toks, key=lambda k: toks[k])
+    assert rep["peak_tokens"]["value"] == max(toks.values())
+    assert rep["peak_cost"]["day"] == max(keys, key=lambda k: snap.daily_total[k]["cost_wb"])
+
+    # 时间维度：单日跨度、最早/最晚时刻、连续使用天数
+    spans = {k: (bounds[k]["last_ts"] - bounds[k]["first_ts"]) / 3_600_000 for k in keys}
+    span_day = max(spans, key=lambda k: spans[k])
+    assert rep["longest_span"]["day"] == span_day
+    assert rep["longest_span"]["hours"] == pytest.approx(spans[span_day])
+    assert rep["streak"] == {"start": d1.isoformat(), "end": today.isoformat(), "days": 3}
+    earliest = min(datetime.fromtimestamp(bounds[k]["first_ts"] / 1000, core.CN_TZ).strftime("%H:%M")
+                   for k in keys)
+    latest = max(datetime.fromtimestamp(bounds[k]["last_ts"] / 1000, core.CN_TZ).strftime("%H:%M")
+                 for k in keys)
+    assert rep["earliest"]["time"] == earliest
+    assert rep["latest"]["time"] == latest
+
+    # 时段分布 24 小时按单模型小时桶的全部记录合计（含未定价/本地部署）
+    h_req = [0] * 24
+    for dm in snap.model_hourly_by_day.values():
+        for day in keys:
+            for h, b in (dm.get(day) or {}).items():
+                h_req[int(h)] += b["all_requests"]
+    assert sum(h_req) == tot["requests"]
+    assert rep["hourly"]["requests"] == h_req
+    peak_h = max(range(24), key=lambda h: (h_req[h], -h))
+    assert rep["hourly"]["peak_hour_requests"] == peak_h
+    assert sum(x["value"] for x in rep["top_credit_days"]) == pytest.approx(
+        sum(sorted(credits.values(), reverse=True)[:3]))
+    assert "最常用模型" in gui_app.report_headline(rep)
+
+    # 空区间与缺 day_bounds 的旧快照（退回 daily_total，不崩溃）
+    empty = gui_app.build_usage_report(snap, ["2001-01-01", "2001-01-02"])
+    assert empty["totals"]["active_days"] == 0 and empty["leaders"]["requests"] is None
+    assert "没有用量记录" in gui_app.report_headline(empty)
+    legacy = gui_app.build_usage_report(replace(snap, day_bounds={}, hourly_total_by_day={}), keys)
+    assert legacy["has_bounds"] is False and legacy["longest_span"] is None
+    assert legacy["totals"]["active_days"] == 3
+    assert legacy["totals"]["requests"] == sum(snap.daily_total[k]["requests"] for k in keys)
+
+
+def test_compute_trend_fit_and_anti_overfit(qapp):
+    import random
+
+    n = 30
+    linear = [None] * n
+    for i in range(2, 28):
+        linear[i] = 2.0 * i + 1.0
+    linear[10] = linear[11] = None  # 内部缺口
+    trend = gui_app.compute_trend(linear)
+    assert len(trend) == n
+    assert trend[:2] == [None, None] and trend[28:] == [None, None]  # 两端不外推
+    assert trend[10] is not None and trend[11] is not None  # 缺口由前后数据拟合
+    assert trend[15] == pytest.approx(31.0, abs=0.3)
+    assert trend[5] == pytest.approx(11.0, abs=0.3)
+    # 有效点不足 4 个 / 全空 → 不拟合
+    assert gui_app.compute_trend([1.0, None, 2.0, None, 3.0]) == [None] * 5
+    assert gui_app.compute_trend([None] * 10) == [None] * 10
+    # 常数序列不抖
+    assert all(v == pytest.approx(5.0) for v in gui_app.compute_trend([5.0] * 8))
+    # 抗过拟合：锯齿 + 噪声的原始波动，被压成平滑趋势
+    rnd = random.Random(7)
+    noisy = [10.0 + (i % 2) * 8.0 - 4.0 + rnd.uniform(-1, 1) for i in range(40)]
+    tr = gui_app.compute_trend(noisy)
+    assert all(v is not None for v in tr)
+
+    def rough(a):
+        d2 = [a[i + 1] - 2 * a[i] + a[i - 1] for i in range(1, len(a) - 1)]
+        return sum(abs(x) for x in d2) / len(d2)
+
+    assert max(tr) - min(tr) < (max(noisy) - min(noisy)) * 0.6
+    assert rough(tr) < rough(noisy) * 0.5
+    # 非负输入（金额/折算值）不得拟合出负趋势：陡降末端截断为 0
+    crash = gui_app.compute_trend([10.0, 9.0, 8.0, 7.0, 0.0, 0.0])
+    assert all(v is None or v >= 0.0 for v in crash) and crash[-1] >= 0.0
+    crash2 = gui_app.compute_trend([100.0, 100.0, 100.0, 100.0, 0.0, 0.0])
+    assert all(v is None or v >= 0.0 for v in crash2)
+    # 长区间性能：约 9860 天（2000→今）全有效序列必须快速返回（滑窗 + 240 锚点抽样）
+    big = [float(i % 13 + 1) for i in range(9860)]
+    t0 = time.perf_counter()
+    bt = gui_app.compute_trend(big)
+    elapsed = time.perf_counter() - t0
+    assert len(bt) == 9860 and all(v is not None for v in bt)
+    assert elapsed < 1.5, elapsed
+    assert max(bt) - min(bt) < max(big) - min(big)  # 仍然平滑而非穿过所有点
+
+
+def test_chart_trend_only_in_gap_window_still_painted(qapp):
+    """缩放到纯缺口窗口（真实值全 None）时，由前后数据拟合出的趋势仍必须绘出而非空态。"""
+    n = 20
+    vals = [None] * n
+    for i in (0, 1, 2, 17, 18, 19):
+        vals[i] = 10.0 + i * 0.5
+    labels = [f"03/{i + 1:02d}" for i in range(n)]
+    tips = [f"2026-03-{i + 1:02d} · 测试" for i in range(n)]
+    trend = gui_app.compute_trend(vals)
+    assert all(trend[i] is not None for i in range(8, 14))  # 缺口内部有拟合值
+    chart = gui_app.MultiLineChart()
+    chart.resize(720, 260)
+    chart.set_data(labels, tips,
+                   [{"name": "flash", "color": gui_app.BLUE, "values": vals}], unit="¥",
+                   trend=[{"name": "flash", "color": "#FF00FF", "values": trend}])
+    chart._armed = True
+    chart._set_zoom(8, 13)
+    assert chart.visible_range() == (8, 13)
+    assert all(vals[i] is None for i in range(8, 14))  # 窗口内真实值全为空
+    assert any(v is not None for v in trend[8:14])     # 仅趋势有拟合值
+    img = chart.grab().toImage()
+    magenta = 0
+    for y in range(img.height()):
+        for x in range(img.width()):
+            c = img.pixelColor(x, y)
+            if c.red() > 150 and c.blue() > 150 and c.green() < 90:
+                magenta += 1
+    assert magenta > 5, magenta
+
+
+def test_chart_zoom_pan_reset_and_date_persistence(qapp):
+    """点击激活 → 滚轮缩放（光标锚点）→ 拖动平移 → 双击复位；缩放按日期保持。"""
+    from PySide6.QtCore import QPointF, Qt
+
+    class _Btn:
+        def __init__(self, x, button=Qt.LeftButton, buttons=Qt.LeftButton):
+            self._x, self._b, self._bt = x, button, buttons
+            self.accepted = False
+
+        def button(self):
+            return self._b
+
+        def buttons(self):
+            return self._bt
+
+        def position(self):
+            return QPointF(self._x, 80.0)
+
+        def accept(self):
+            self.accepted = True
+
+        def ignore(self):
+            self.accepted = False
+
+    class _Wheel:
+        def __init__(self, x, dy=120):
+            self._x, self._dy = x, dy
+            self.accepted = None
+
+        def position(self):
+            return QPointF(self._x, 80.0)
+
+        def angleDelta(self):
+            return gui_app.QPoint(0, self._dy)
+
+        def accept(self):
+            self.accepted = True
+
+        def ignore(self):
+            self.accepted = False
+
+    n = 60
+    labels = [f"01/{i % 28 + 1:02d}" for i in range(n)]
+    tips = [f"2026-01-{i + 1:02d} · 测试" for i in range(n)]
+    vals = [float(i % 7 + 1) for i in range(n)]
+    chart = gui_app.MultiLineChart()
+    chart.resize(720, 260)
+    chart.set_data(labels, tips, [{"name": "flash", "color": gui_app.BLUE, "values": vals}], unit="¥")
+    assert not chart.grab().isNull()
+    assert chart.visible_range() == (0, n - 1)
+    mid = chart._plot.left() + chart._plot.width() * 0.5
+    # 未点击激活时滚轮不生效
+    w = _Wheel(mid, 120)
+    chart.wheelEvent(w)
+    assert chart.visible_range() == (0, n - 1) and w.accepted is False
+    # 点一下激活
+    chart.mousePressEvent(_Btn(mid))
+    chart.mouseReleaseEvent(_Btn(mid))
+    assert chart._armed
+    chart.wheelEvent(w)
+    assert w.accepted is True
+    lo, hi = chart.visible_range()
+    assert hi - lo + 1 < n and lo <= 30 <= hi
+    assert chart.zoom_state() == (tips[lo][:10], tips[hi][:10])
+    # 连续放大到最小 6 个点
+    cx = chart._plot.left() + chart._plot.width() * 0.5
+    for _ in range(15):
+        chart.wheelEvent(_Wheel(cx, 120))
+    lo, hi = chart.visible_range()
+    assert hi - lo + 1 == 6
+    # 缩小到底自动复位为全量
+    for _ in range(30):
+        chart.wheelEvent(_Wheel(cx, -120))
+    assert chart.visible_range() == (0, n - 1) and chart.zoom_state() is None
+    # 靠右放大后拖动平移
+    chart.zoom_at(chart._plot.left() + chart._plot.width() * 0.9, 4.0)
+    chart.grab()
+    lo0, hi0 = chart.visible_range()
+    count = hi0 - lo0 + 1
+    p0 = chart._plot.left() + 180
+    chart.mousePressEvent(_Btn(p0))
+    chart.mouseMoveEvent(_Btn(p0 + 220))
+    lo1, hi1 = chart.visible_range()
+    assert hi1 - lo1 + 1 == count and lo1 < lo0  # 向右拖 → 窗口前移
+    chart.mouseReleaseEvent(_Btn(p0 + 220))
+    # 双击复位
+    chart.mouseDoubleClickEvent(_Btn(cx))
+    assert chart.visible_range() == (0, n - 1) and chart.zoom_state() is None
+    # 缩放按日期保持：同样日期的新快照刷新后不跳回全量
+    chart.zoom_at(cx, 3.0)
+    z = chart.zoom_state()
+    assert z is not None
+    chart.set_data(labels, tips, [{"name": "flash", "color": gui_app.BLUE,
+                                   "values": [v * 2 for v in vals]}], unit="¥")
+    assert chart.zoom_state() == z and chart.visible_range() != (0, n - 1)
+    # 数据不再包含缩放的日期区间 → 自动复位
+    chart.set_data(labels[:10], tips[:10],
+                   [{"name": "flash", "color": gui_app.BLUE, "values": vals[:10]}], unit="¥")
+    assert chart.zoom_state() is None and chart.visible_range() == (0, 9)
+
+
+def test_price_window_trend_and_compare_controls(qapp, tmp_path, monkeypatch):
+    root = tmp_path / "wb"
+    info = _build_root(root)
+    d1 = info["d1"]
+    # 补充 4 个更早的活跃日，使 30 天区间有 ≥4 个有效折算日（趋势可拟合）
+    for k in range(3, 7):
+        day = info["today"] - timedelta(days=k)
+        _write(root, f"extra{k}", [
+            {"type": "ai-title", "content": f"补充任务{k}"},
+            _usage(_ts(day, 20, 0), f"e{k}", "deepseek-v4.1-flash",
+                   1_000_000, 500_000, 0, credit=2),
+        ])
+    win = gui_app.MainWindow(_opts(root))
+    try:
+        assert wait_until(qapp, lambda: win.last_snap is not None)
+        win.on_range_changed("all")
+        win.open_price_window()
+        qapp.processEvents()
+        pw = win._price_window
+
+        # 趋势按钮：默认关；点亮后出现虚线趋势序列与图例
+        assert pw.trend_btn.isEnabled() and not pw.trend_btn.isChecked()
+        assert pw.main_chart._trend == []
+        pw.trend_btn.click()
+        qapp.processEvents()
+        assert pw.trend_btn.isChecked()
+        assert len(pw.main_chart._trend) == 1
+        tr = pw.main_chart._trend[0]
+        data = pw.main_chart._series[0]["values"]
+        assert tr["name"] == "全部模型" and len(tr["values"]) == len(data)
+        valid_idx = [i for i, v in enumerate(data) if v is not None]
+        assert tr["values"][valid_idx[0]] is not None and tr["values"][valid_idx[-1]] is not None
+        assert all(tr["values"][i] is None for i in range(valid_idx[0]))
+        assert all(tr["values"][i] is None for i in range(valid_idx[-1] + 1, len(data)))
+        legend_texts = [lbl.text() for lbl in pw.legend_host.findChildren(gui_app.QLabel)]
+        assert any("趋势（拟合）" in x for x in legend_texts)
+        assert not pw.grab().isNull()
+        # 趋势结果按序列数值缓存：同一数据刷新快照时不重复拟合
+        mono_calls = []
+        real_trend = gui_app.compute_trend
+
+        def counting_trend(v, *a, **k):
+            mono_calls.append(1)
+            return real_trend(v, *a, **k)
+
+        monkeypatch.setattr(gui_app, "compute_trend", counting_trend)
+        cached_vals = pw.main_chart._trend[0]["values"]
+        pw.set_snapshot(pw.snap)
+        qapp.processEvents()
+        assert mono_calls == []
+        assert pw.main_chart._trend[0]["values"] is cached_vals
+        # 数据变化后缓存失效重算；缓存达到 32 条时清空重建
+        from dataclasses import replace
+
+        base = pw.snap
+        day_key = d1.isoformat()
+
+        def bumped(extra):
+            dt = dict(base.daily_total)
+            b = dict(dt[day_key])
+            b["cost_wb"] = float(b["cost_wb"]) + extra
+            dt[day_key] = b
+            return replace(base, daily_total=dt)
+
+        pw.set_snapshot(bumped(5.0))
+        qapp.processEvents()
+        assert len(mono_calls) >= 1
+        pw._trend_cache = {("x", i): [] for i in range(32)}
+        before_calls = len(mono_calls)
+        pw.set_snapshot(bumped(6.0))
+        qapp.processEvents()
+        assert len(mono_calls) > before_calls
+        assert len(pw._trend_cache) == 1
+        pw.set_snapshot(base)
+        qapp.processEvents()
+        pw.trend_btn.click()
+        qapp.processEvents()
+        assert pw.main_chart._trend == []
+        assert not any("趋势（拟合）" in lbl.text()
+                       for lbl in pw.legend_host.findChildren(gui_app.QLabel))
+        monkeypatch.setattr(gui_app, "compute_trend", real_trend)
+
+        # 单选切换 → 比较按钮点亮 → 多选叠加 → 再次点击取消
+        pw._chips["glm-5.3-flash"].click()
+        qapp.processEvents()
+        assert pw.selected_models == ["glm-5.3-flash"] and not pw.compare_mode
+        pw.compare_btn.click()
+        qapp.processEvents()
+        assert pw.compare_mode and pw.compare_btn.isChecked()
+        pw._chips["deepseek-flash"].click()
+        qapp.processEvents()
+        assert set(pw.selected_models) == {"glm-5.3-flash", "deepseek-flash"}
+        assert len(pw.main_chart._series) == 2
+        assert pw.compare_btn.isChecked() and pw.compare_mode
+        # 再点一次已选模型取消叠加，仍在比较模式
+        pw._chips["deepseek-flash"].click()
+        qapp.processEvents()
+        assert pw.selected_models == ["glm-5.3-flash"] and pw.compare_mode
+        assert [s["name"] for s in pw.main_chart._series] == ["GLM-5.3 Flash"]
+        pw._chips["deepseek-flash"].click()
+        qapp.processEvents()
+        assert len(pw.selected_models) == 2 and pw.compare_mode
+        # 关闭比较按钮：多选折叠为最先选中的那个（单选模式）
+        pw.compare_btn.click()
+        qapp.processEvents()
+        assert not pw.compare_mode and pw.selected_models == ["glm-5.3-flash"]
+        assert [s["name"] for s in pw.main_chart._series] == ["GLM-5.3 Flash"]
+        assert not pw._chips["deepseek-flash"].isChecked()
+        # 比较开启时点「全部模型」→ 清空并退出比较
+        pw.compare_btn.click()
+        qapp.processEvents()
+        assert pw.compare_mode
+        pw._chips[""].click()
+        qapp.processEvents()
+        assert pw.selected_models == [] and not pw.compare_mode
+        assert not pw.compare_btn.isChecked() and pw._chips[""].isChecked()
+
+        # 单日区间只有 1 个有效点：趋势不可用（自动关闭并禁用按钮）
+        pw.trend_btn.click()
+        qapp.processEvents()
+        pw.apply_custom_range(d1, d1)
+        qapp.processEvents()
+        assert pw.main_chart._values() != []
+        assert not pw.trend_btn.isEnabled() and not pw.trend_btn.isChecked()
+        assert pw.main_chart._trend == []
+        pw.reject()
+        assert not pw.isVisible()
+        qapp.processEvents()
+        assert win._price_window is None
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_usage_report_window_freeze_and_lifecycle(qapp, tmp_path):
+    from dataclasses import replace
+
+    root = tmp_path / "wb"
+    info = _build_root(root)
+    today, d1 = info["today"], info["d1"]
+    win = gui_app.MainWindow(_opts(root))
+    try:
+        assert wait_until(qapp, lambda: win.last_snap is not None)
+        win.on_range_changed("all")
+        win.open_price_window()
+        qapp.processEvents()
+        pw = win._price_window
+        orig_snap = pw.snap
+        pw.apply_custom_range(d1, today)
+        qapp.processEvents()
+
+        pw.report_btn.click()
+        qapp.processEvents()
+        rw = pw._report_window
+        assert rw is not None and rw.report["totals"]["active_days"] == 3
+        frozen = json.loads(json.dumps(rw.report["totals"]))
+        assert frozen["requests"] == sum(b["requests"] for b in orig_snap.day_bounds.values())
+        # 报告窗口内容与美观结构
+        assert "最常用模型" in rw.awards and "%" in rw.awards["最常用模型"].sub.toolTip()
+        assert len(rw.kpi_cards) == 6
+        assert len(rw.model_bars._rows) == len(rw.report["models"])
+        assert "单日积分 Top 3" in rw.top_days_label.text()
+        assert len(rw.hour_chart._points) == 24
+        assert not rw.grab().isNull()
+
+        # 生成后冻结：后续快照变化不改变已打开报告
+        fake = replace(orig_snap, daily_total={
+            d: {**b, "credit": b["credit"] * 2} for d, b in orig_snap.daily_total.items()})
+        pw.set_snapshot(fake)
+        qapp.processEvents()
+        assert pw._report_window is rw and rw.report["totals"] == frozen
+        # 再次手动生成：重新计算并替换为新的报告窗口
+        pw.generate_usage_report()
+        qapp.processEvents()
+        rw2 = pw._report_window
+        assert rw2 is not None and rw2 is not rw
+        assert rw2.report["totals"]["credit"] == pytest.approx(frozen["credit"] * 2)
+        rw2.reject()
+        qapp.processEvents()
+        assert pw._report_window is None
+        # 关闭按钮路径（closeEvent）同样清理引用并隐藏
+        pw.generate_usage_report()
+        qapp.processEvents()
+        rw_close = pw._report_window
+        assert rw_close is not None
+        rw_close.close()
+        assert not rw_close.isVisible()
+        qapp.processEvents()
+        assert pw._report_window is None
+
+        # 空区间不生成，并在工具条提示
+        pw.set_snapshot(orig_snap)
+        pw.apply_custom_range(date(2001, 1, 1), date(2001, 1, 2))
+        qapp.processEvents()
+        pw.generate_usage_report()
+        qapp.processEvents()
+        assert pw._report_window is None
+        assert "暂无用量记录" in pw.live_note.text()
+        pw._restore_live_note()
+        assert "实时刷新" in pw.live_note.text()
+
+        # 关闭价格窗口时报告窗口一并关闭
+        pw.apply_custom_range(d1, today)
+        qapp.processEvents()
+        pw.generate_usage_report()
+        qapp.processEvents()
+        rw3 = pw._report_window
+        assert rw3 is not None
+        pw.close()
+        assert pw._report_window is None
+        assert not rw3.isVisible()
+        qapp.processEvents()
+        assert win._price_window is None
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_usage_report_zero_credit_and_request_fallback(qapp, tmp_path):
+    """0 积分活跃日不参与最低积分；积分全为 0 时不伪造积分峰值，按请求展示并如实标注。"""
+    today = _today()
+    d1 = today - timedelta(days=1)
+    mj = [{"id": "deepseek-flash", "name": "DeepSeek", "vendor": "DeepSeek",
+           "url": "https://api.deepseek.com", "apiKey": "x"}]
+    root = tmp_path / "wb1"
+    root.mkdir()
+    (root / "models.json").write_text(json.dumps(mj), encoding="utf-8")
+    _write(root, "mix", [
+        {"type": "ai-title", "content": "混合积分日"},
+        _usage(_ts(d1, 10, 0), "a1", "deepseek-v4.1-flash", 1_000_000, 0, 0, credit=10),
+        _usage(_ts(today, 15, 0), "a2", "deepseek-flash", 1_000_000, 0, 0,
+               request_model_id="custom-local:deepseek-flash"),  # 自付 API，无积分
+    ])
+    snap = core.collect(_ctx(root))
+    rep = gui_app.build_usage_report(snap, [d1.isoformat(), today.isoformat()])
+    assert rep["totals"]["active_days"] == 2
+    assert rep["peak_credit"]["day"] == d1.isoformat()
+    assert rep["peak_credit"]["value"] == pytest.approx(10.0)
+    assert rep["hourly"]["has_credit"] is True and rep["hourly"]["peak_hour_credit"] == 10
+
+    root2 = tmp_path / "wb2"
+    root2.mkdir()
+    (root2 / "models.json").write_text(json.dumps(mj), encoding="utf-8")
+    _write(root2, "selfonly", [
+        {"type": "ai-title", "content": "仅自付"},
+        _usage(_ts(today, 15, 0), "b1", "deepseek-flash", 1_000_000, 0, 0,
+               request_model_id="custom-local:deepseek-flash"),
+        _usage(_ts(d1, 9, 0), "b2", "deepseek-flash", 500_000, 0, 0,
+               request_model_id="custom-local:deepseek-flash"),
+    ])
+    snap2 = core.collect(_ctx(root2))
+    rep2 = gui_app.build_usage_report(snap2, [d1.isoformat(), today.isoformat()])
+    assert rep2["low_credit"] is None and rep2["peak_credit"] is None
+    h = rep2["hourly"]
+    assert h["has_credit"] is False and h["peak_hour_credit"] is None
+    assert h["requests"][15] == 1 and h["requests"][9] == 1
+    assert max(h["requests"]) == 1 and h["peak_hour_requests"] in (9, 15)
+    assert all(v == 0 for v in h["credits"])
+    rw = gui_app.UsageReportWindow(None, rep2)
+    try:
+        assert "单日最低积分（有积分日）" in rw.awards
+        assert "最活跃时段（按请求）" in rw.awards
+        assert "无积分记录" in rw.awards["最活跃时段（按请求）"].sub.toolTip()
+        labels = [lbl.text() for lbl in rw.findChildren(gui_app.QLabel)]
+        assert any("时段分布 · 按请求" in t for t in labels)
+        assert len(rw.hour_chart._points) == 24
+        assert sum(pt["value"] for pt in rw.hour_chart._points) == 2
+        assert rw.estimate_note.isHidden()
+        assert not rw.grab().isNull()
+    finally:
+        rw.close()
         qapp.processEvents()
 
 
