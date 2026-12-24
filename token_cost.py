@@ -6,9 +6,12 @@
   ~/.workbuddy/projects/*/*.jsonl   逐请求 providerData.rawUsage
   ~/.workbuddy/workbuddy.db        sessions 表（标题 / 模型 / 状态）
   ~/.workbuddy/sessions/*.json     当前活跃窗口 ID（可用 --exclude-current 排除）
+  ~/.workbuddy/models.json         自定义端点（区分本地部署与自付 API，不读取 apiKey）
 
-定价源: DeepSeek 官方定价页，联网校验；失败时回落内置价格表。
-价格单位: 人民币元 / 百万 tokens，顺序为 (缓存命中输入, 缓存未命中输入, 输出)。
+定价源: 各模型厂商官方定价页（DeepSeek / 智谱 / Kimi / MiniMax / 腾讯混元），
+  仅在手动点击“更新定价”或 CLI --update-pricing 时联网拉取并缓存到本地；
+  离线或拉取失败时回落到内置价表。按记录的实际模型动态计价，DeepSeek 分峰谷价，
+  Kimi 另含缓存写入，其余厂商按缓存命中/未命中/输出三档。价格单位：元 / 百万 tokens。
 
 运行模式:
   默认（双击 exe）        持续实时刷新：每 3 秒重扫一次，控制台原地重绘，Ctrl+C 退出
@@ -19,41 +22,97 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
+import gzip
+import html as html_lib
+import io
+import ipaddress
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
 import urllib.request
+import zlib
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
-VERSION = "5.5.0"
+VERSION = "5.6.0"
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
-# 定价页正常约 100 KB；上限用于挡住异常或恶意超大响应，避免一次性读入内存
-MAX_PRICING_BYTES = 4 * 1024 * 1024
+# 腾讯混元页面解压后约 4.8 MB；上限挡住异常超大响应，同时容纳该页
+MAX_PRICING_BYTES = 12 * 1024 * 1024
 USER_AGENT = f"Mozilla/5.0 (compatible; WorkBuddyTokenCost/{VERSION})"
+PRICE_CACHE_ENV = "WORKBUDDY_TOKEN_COST_PRICING_CACHE"
 
-# 内置兜底价（元/百万 tokens，快照 2026-09-10）：(缓存命中输入, 未命中输入, 输出)
-FALLBACK_PRICES = {"offpeak": (0.02, 1.0, 4.0), "peak": (0.04, 2.0, 8.0)}
+# 各厂商官方定价页（只取模型厂商自有模型，第三方部署价不进入价表）
+ZHIPU_PRICING_URL = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+KIMI_PRICING_URL = "https://platform.kimi.com/docs/pricing/chat"
+MINIMAX_PRICING_URL = "https://platform.minimax.cn/docs/pricing/overview.md"
+TENCENT_PRICING_URL = "https://cloud.tencent.com/document/product/1823/130055"
 
-# 官网模型名 deepseek-flash 在本机日志中的等价标识；
-# deepseek-v4-flash / -vision-exp 按官网脚注路由至 Flash 并按 Flash 价格计费。
-FLASH_MODELS = {
-    "deepseek-flash",
-    "deepseek-v4.1-flash",
-    "deepseek-v4-flash",
-    "deepseek-v4-flash-vision-exp",
+# 价条目：hit=缓存命中输入，miss=缓存未命中输入，out=输出（元/百万 tokens）
+# 特例：仅 DeepSeek 带 peak（高峰价）；仅 Kimi 带 cache_write（5min/1h，元/百万 tokens）
+# 内置价表快照 2026-12-24，在线更新失败或离线时使用
+BUILTIN_PRICE_BOOK = {
+    "deepseek-flash": {
+        "vendor": "deepseek", "hit": 0.02, "miss": 1.0, "out": 4.0,
+        "peak": {"hit": 0.04, "miss": 2.0, "out": 8.0},
+    },
+    "deepseek-v4-pro": {
+        "vendor": "deepseek", "hit": 0.15, "miss": 4.5, "out": 13.5,
+        "peak": {"hit": 0.30, "miss": 9.0, "out": 27.0},
+    },
+    "glm-5.3-flash": {"vendor": "zhipu", "hit": 0.23, "miss": 0.8, "out": 2.8},
+    "glm-5.3": {"vendor": "zhipu", "hit": 2.0, "miss": 8.0, "out": 28.0},
+    "glm-5.4": {"vendor": "zhipu", "hit": 2.0, "miss": 8.0, "out": 28.0},
+    "kimi-k3.2-flash": {
+        "vendor": "kimi", "hit": 0.04, "miss": 2.0, "out": 8.0,
+        "cache_write": {"5m": 2.0, "1h": 4.0},
+    },
+    "minimax-m3.1-flash": {"vendor": "minimax", "hit": 0.10, "miss": 1.0, "out": 4.0},
+    "minimax-m4": {"vendor": "minimax", "hit": 0.30, "miss": 5.0, "out": 20.0},
+    "minimax-m4-highspeed": {"vendor": "minimax", "hit": 0.60, "miss": 10.0, "out": 40.0},
+    "hy4-flash": {"vendor": "tencent", "hit": 0.02, "miss": 0.5, "out": 2.0},
+    "hy4": {"vendor": "tencent", "hit": 0.30, "miss": 6.0, "out": 18.0},
+    "hy3": {"vendor": "tencent", "hit": 0.25, "miss": 1.0, "out": 4.0},
 }
-# 官网说明 2026-09-14 后 v4-pro 请求路由至 Flash 并按 Flash 价计费；默认仍单独排除。
-ROUTED_PRO_MODELS = {"deepseek-v4-pro"}
+
+# 日志里的模型名/WorkBuddy 别名 -> 官方价表模型名（仅列出与官方名不同的）
+MODEL_ALIASES = {
+    "deepseek-v4.1-flash": "deepseek-flash",
+    "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4-flash-vision-exp": "deepseek-flash",
+    "deepseek-v4.1-flash-1214": "deepseek-flash",
+    "fast-model": "deepseek-flash",
+    "hy4-free": "hy4-flash",
+    "hy4-flash-free": "hy4-flash",
+    "hy4flash-free": "hy4-flash",
+    "hy4free": "hy4-flash",
+    # 官方价页暂无 hy4.1-flash 独立行，映射后保持未定价（仅标注），拿到官方价再补
+    "hy4.1-flash-free": "hy4.1-flash",
+}
+VENDOR_NAMES = {"deepseek": "DeepSeek", "zhipu": "智谱", "kimi": "Kimi",
+                "minimax": "MiniMax", "tencent": "腾讯混元"}
+VENDOR_SOURCES = {
+    "deepseek": ("DeepSeek", PRICING_URL),
+    "zhipu": ("智谱", ZHIPU_PRICING_URL),
+    "kimi": ("Kimi", KIMI_PRICING_URL),
+    "minimax": ("MiniMax", MINIMAX_PRICING_URL),
+    "tencent": ("腾讯混元", TENCENT_PRICING_URL),
+}
+# --all-models 时未定价模型的估算兜底直接复用 deepseek-flash 条目
 
 
 def setup_console() -> None:
@@ -86,44 +145,448 @@ def enable_vt_mode() -> bool:
         return False
 
 
-def fetch_prices(timeout: float = 6.0):
-    """从官网定价页解析 deepseek-flash 的 6 个单价；解析或校验失败则抛异常。
+def _num(value) -> float:
+    v = float(value)
+    if not math.isfinite(v) or v < 0:
+        raise ValueError("价格必须是非负有限数")
+    return v
 
-    响应先做状态码、Content-Type 与大小上限校验，再交给正则解析；
-    任何异常都由调用方回落到 FALLBACK_PRICES。
-    """
-    req = urllib.request.Request(PRICING_URL, headers={"User-Agent": USER_AGENT})
+
+def _valid_rates(hit, miss, out) -> bool:
+    return 0 < hit <= miss < out
+
+
+def _clean_entry(entry) -> dict | None:
+    """校验并规范化一条价条目；结构不合法返回 None。"""
+    if not isinstance(entry, dict):
+        return None
+    try:
+        hit, miss, out = _num(entry["hit"]), _num(entry["miss"]), _num(entry["out"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not _valid_rates(hit, miss, out):
+        return None
+    vendor = str(entry.get("vendor") or "").lower()
+    if vendor not in VENDOR_NAMES:
+        return None
+    clean = {"vendor": vendor, "hit": hit, "miss": miss, "out": out}
+    peak = entry.get("peak")
+    if isinstance(peak, dict):
+        try:
+            ph, pm, po = _num(peak["hit"]), _num(peak["miss"]), _num(peak["out"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if _valid_rates(ph, pm, po):
+            clean["peak"] = {"hit": ph, "miss": pm, "out": po}
+    cw = entry.get("cache_write")
+    if isinstance(cw, dict):
+        vals = {}
+        for key in ("5m", "1h"):
+            if key in cw:
+                try:
+                    vals[key] = _num(cw[key])
+                except (TypeError, ValueError):
+                    pass
+        if vals:
+            clean["cache_write"] = vals
+    return clean
+
+
+def price_cache_path() -> Path:
+    """在线价表缓存位置；不写 ~/.workbuddy，保持数据目录只读。"""
+    override = os.environ.get(PRICE_CACHE_ENV)
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "WorkBuddyTokenCost" / "pricing_cache.json"
+    return Path.home() / ".cache" / "WorkBuddyTokenCost" / "pricing_cache.json"
+
+
+def load_price_book(use_cache: bool = True, cache_path: Path | str | None = None
+                    ) -> tuple[dict, str, float]:
+    """返回 (价表, 来源说明, 更新时间戳)。内置价表打底，本地缓存按模型覆盖。"""
+    book = copy.deepcopy(BUILTIN_PRICE_BOOK)
+    if not use_cache:
+        return book, f"内置价表（离线 · {len(book)} 个模型）", 0.0
+    path = Path(cache_path) if cache_path else price_cache_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return book, f"内置价表（{len(book)} 个模型）", 0.0
+    models = data.get("models") if isinstance(data, dict) else None
+    updated_at = 0.0
+    if isinstance(data, dict):
+        raw_ts = data.get("updated_at")
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+            try:
+                ts_val = float(raw_ts)
+            except (TypeError, ValueError, OverflowError):
+                ts_val = 0.0
+            # 拒绝 NaN/Infinity/负值/远未来时间，避免 fromtimestamp 抛错导致启动失败
+            if math.isfinite(ts_val) and 0 < ts_val <= time.time() + 86400:
+                updated_at = ts_val
+    merged = 0
+    if isinstance(models, dict):
+        for key, entry in models.items():
+            clean = _clean_entry(entry)
+            if clean:
+                book[str(key).lower()] = clean
+                merged += 1
+    if merged and updated_at:
+        stamp = datetime.fromtimestamp(updated_at, CN_TZ).strftime("%m-%d %H:%M")
+        return book, f"本地价表（在线更新于 {stamp} · {len(book)} 个模型）", updated_at
+    if merged:
+        return book, f"本地价表（更新时间无效 · {len(book)} 个模型）", 0.0
+    return book, f"内置价表（{len(book)} 个模型）", 0.0
+
+
+def _write_price_cache(path: Path, book: dict, updated_at: float, vendors: dict) -> None:
+    payload = {"schema": 1, "updated_at": updated_at, "vendors": vendors, "models": book}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 唯一临时名 + 原子替换，避免 GUI/CLI 并发更新互相截断同一 .tmp
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _http_get_text(url: str, timeout: float = 10.0,
+                   max_bytes: int = MAX_PRICING_BYTES) -> str:
+    """读取官方定价页文本：限制状态码、类型与解压后大小，支持 gzip。"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": USER_AGENT, "Accept-Encoding": "gzip",
+        "Accept": "text/html,text/plain,text/markdown,*/*;q=0.5",
+    })
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         status = getattr(resp, "status", 200)
         if status != 200:
             raise ValueError(f"定价页返回 HTTP {status}")
         ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if ctype and ctype not in ("text/html", "text/plain"):
+        if ctype and not (ctype.startswith("text/") or ctype == "application/json"):
             raise ValueError(f"定价页返回了非文本内容: {ctype}")
-        raw = resp.read(MAX_PRICING_BYTES + 1)
-    if len(raw) > MAX_PRICING_BYTES:
-        raise ValueError("定价页超过 4 MiB 上限，已中止解析")
-    html = raw.decode("utf-8", "replace")
-    start = html.find('rowspan="6">价格')
-    segment = html[start:] if start >= 0 else html
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        raw = resp.read(max_bytes + 1)
+    if "gzip" in enc:
+        try:
+            # 边解压边限长，避免压缩炸弹在解压后才被大小检查拦截
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                raw = gz.read(max_bytes + 1)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ValueError(f"定价页 gzip 解压失败: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise ValueError(f"定价页超过 {max_bytes // (1024 * 1024)} MiB 上限，已中止解析")
+    return raw.decode("utf-8", "replace")
+
+
+def parse_deepseek_prices(page: str) -> dict:
+    """DeepSeek 官方页：deepseek-flash / deepseek-v4-pro 各取峰谷 6 个单价。"""
+    m = re.search(
+        r"模型</td>\s*<td>([a-z0-9.\-]+)(?:<sup>.*?</sup>)?</td>\s*"
+        r"<td>([a-z0-9.\-]+)</td>", page, re.I)
+    if not m:
+        raise ValueError("DeepSeek 价格表未找到模型列")
+    names = [m.group(1).lower(), m.group(2).lower()]
+    start = page.find("价格", m.end())
+    end = page.find("</table>", start if start >= 0 else m.end())
+    seg = page[start:end if end > 0 else (start + 20000)]
     rows = re.findall(
-        r"<td>(空闲|高峰)时段</td><td>([\d.]+)元</td><td>([\d.]+)元</td>", segment
-    )
-    labels = [r[0] for r in rows[:6]]
-    values = [float(r[1]) for r in rows[:6]]
-    if labels != ["空闲", "高峰", "空闲", "高峰", "空闲", "高峰"]:
-        raise ValueError("定价表结构已变化，未解析到预期的 6 行")
-    prices = {
-        "offpeak": (values[0], values[2], values[4]),
-        "peak": (values[1], values[3], values[5]),
-    }
-    for k in ("offpeak", "peak"):
-        if min(prices[k]) <= 0 or not (prices[k][0] < prices[k][1] < prices[k][2]):
-            raise ValueError("解析到的价格数值不合理")
-    for a, b in zip(prices["offpeak"], prices["peak"]):
-        if abs(a * 2 - b) > 1e-9:
-            raise ValueError("闲时/高峰价格不满足 1:2 关系")
-    return prices
+        r"<td>(空闲|高峰)时段</td><td>([\d.]+)元</td><td>([\d.]+)元</td>", seg)
+    if len(rows) != 6 or [r[0] for r in rows] != ["空闲", "高峰"] * 3:
+        raise ValueError("DeepSeek 价格表结构已变化，未解析到 6 行峰谷价")
+    vals = [(_num(r[1]), _num(r[2])) for r in rows]
+    entries: dict[str, dict] = {}
+    for idx, name in enumerate(names):
+        off = {"hit": vals[0][idx], "miss": vals[2][idx], "out": vals[4][idx]}
+        peak = {"hit": vals[1][idx], "miss": vals[3][idx], "out": vals[5][idx]}
+        if not _valid_rates(off["hit"], off["miss"], off["out"]):
+            raise ValueError(f"DeepSeek {name} 闲时价格不合理")
+        for key in ("hit", "miss", "out"):
+            if abs(off[key] * 2 - peak[key]) > 1e-6:
+                raise ValueError(f"DeepSeek {name} 峰谷价不满足 1:2 关系")
+        entries[name] = {**off, "peak": peak}
+    return entries
+
+
+def parse_zhipu_prices(page: str) -> dict:
+    """智谱 BigModel 官方页：仅取“唯一一行且条件为单值上下文”的 GLM 模型，阶梯/多规格整体丢弃。"""
+    rows_by_key: dict[str, list[list[str]]] = {}
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S):
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+        if len(tds) < 6:
+            continue
+        cells = [re.sub(r"<[^>]+>", "", td).strip() for td in tds]
+        if not re.fullmatch(r"GLM-[0-9A-Za-z.\-]+", cells[0]):
+            continue
+        rows_by_key.setdefault(cells[0].lower(), []).append(cells)
+    entries: dict[str, dict] = {}
+    for key, rows in rows_by_key.items():
+        # 同名多行 = 按长度/规格分级；条件列非单值（如“输入长度 ≥32K”）同样视为阶梯
+        if len(rows) != 1 or not re.fullmatch(r"\d+(?:\.\d+)?[KMG]", rows[0][1]):
+            continue
+        cells = rows[0]
+        try:
+            price_in, price_out, price_hit = _num(cells[2]), _num(cells[3]), _num(cells[5])
+        except ValueError:
+            continue
+        if _valid_rates(price_hit, price_in, price_out):
+            entries[key] = {"hit": price_hit, "miss": price_in, "out": price_out}
+    if not entries:
+        raise ValueError("智谱价格表未解析到 GLM 模型")
+    return entries
+
+
+def parse_kimi_prices(page: str) -> dict:
+    """Kimi 官方页：K3 表行依次为 输入、输出、缓存命中、缓存写入 5min、缓存写入 1h。"""
+    pattern = re.compile(
+        r"children:`([A-Za-z0-9._\-]+)`\}\),"
+        r"`¥([\d.]+) / MTok`,`¥([\d.]+) / MTok`,`¥([\d.]+) / MTok`,"
+        r"`¥([\d.]+) / MTok`,`¥([\d.]+) / MTok`")
+    entries: dict[str, dict] = {}
+    for m in pattern.finditer(page):
+        name = m.group(1).lower()
+        if not name.startswith("kimi-"):
+            continue
+        miss, out, hit, cw5, cw1 = (_num(m.group(i)) for i in range(2, 7))
+        if not _valid_rates(hit, miss, out):
+            continue
+        entries.setdefault(name, {
+            "hit": hit, "miss": miss, "out": out,
+            "cache_write": {"5m": cw5, "1h": cw1},
+        })
+    if not entries:
+        raise ValueError("Kimi 价格表未解析到模型")
+    return entries
+
+
+def parse_minimax_prices(md: str) -> dict:
+    """MiniMax 官方定价概览 Markdown：只取“官方模型”小节，忽略三方模型表。"""
+    parts = md.split("### 官方模型", 1)
+    if len(parts) != 2:
+        raise ValueError("MiniMax 价格表未找到官方模型小节")
+    body = parts[1].split("\n### ", 1)[0]
+    entries: dict[str, dict] = {}
+    for line in body.splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip().strip("*").strip() for c in line.strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        name = cells[0]
+        if not re.fullmatch(r"MiniMax-[A-Za-z0-9.\-]+", name):
+            continue
+        if name.lower() == "minimax-internal-model":
+            continue
+        try:
+            price_in, price_out, price_hit = _num(cells[1]), _num(cells[2]), _num(cells[3])
+        except ValueError:
+            continue
+        if _valid_rates(price_hit, price_in, price_out):
+            entries[name.lower()] = {"hit": price_hit, "miss": price_in, "out": price_out}
+    if not entries:
+        raise ValueError("MiniMax 价格表未解析到官方模型")
+    return entries
+
+
+def parse_tencent_prices(page: str) -> dict:
+    """腾讯云 TokenHub 价格页：只取 hy* 自有模型行，忽略同页第三方模型；首个地域表为准。"""
+    entries: dict[str, dict] = {}
+    for row in page.split("<tr")[1:]:
+        vals = re.findall(r'data-slate-string="true">(.*?)</span>', row)
+        if len(vals) < 7:
+            continue
+        cells = [html_lib.unescape(v).strip() for v in vals]
+        model_id = cells[1].lower()
+        if not model_id.startswith("hy"):
+            continue
+        try:
+            price_in, price_out, price_hit = _num(cells[4]), _num(cells[5]), _num(cells[6])
+        except ValueError:
+            continue
+        if model_id not in entries and _valid_rates(price_hit, price_in, price_out):
+            entries[model_id] = {"hit": price_hit, "miss": price_in, "out": price_out}
+    if not entries:
+        raise ValueError("腾讯混元价格表未解析到 Hy 模型")
+    return entries
+
+
+VENDOR_PARSERS = {
+    "deepseek": parse_deepseek_prices,
+    "zhipu": parse_zhipu_prices,
+    "kimi": parse_kimi_prices,
+    "minimax": parse_minimax_prices,
+    "tencent": parse_tencent_prices,
+}
+
+
+def fetch_vendor_prices(vendor: str, timeout: float = 10.0) -> dict:
+    """拉取并解析单一厂商官方定价页；返回清洗后的 {官方模型名: 价条目}。"""
+    _, url = VENDOR_SOURCES[vendor]
+    raw = VENDOR_PARSERS[vendor](_http_get_text(url, timeout=timeout))
+    entries: dict[str, dict] = {}
+    for key, entry in raw.items():
+        candidate = dict(entry) if isinstance(entry, dict) else {}
+        candidate["vendor"] = vendor
+        clean = _clean_entry(candidate)
+        if clean is None:
+            raise ValueError(f"{vendor} 返回了非法价格条目: {key}")
+        entries[str(key).lower()] = clean
+    if not entries:
+        raise ValueError(f"{vendor} 价格表为空")
+    return entries
+
+
+def refresh_price_book(current_book: dict, cache_path: Path | str | None = None,
+                       timeout: float = 10.0) -> dict:
+    """并发拉取 5 家官方定价页；成功厂商整体替换，失败厂商保留原价并写回缓存。"""
+    results: dict[str, tuple[bool, dict, str]] = {}
+    pool = ThreadPoolExecutor(max_workers=len(VENDOR_SOURCES))
+    try:
+        futs = {pool.submit(fetch_vendor_prices, v, timeout): v for v in VENDOR_SOURCES}
+        try:
+            # 总体等待只比单请求超时多 5 秒，保证 GUI 关窗等待能覆盖
+            for fut in as_completed(futs, timeout=timeout + 5):
+                vendor = futs[fut]
+                try:
+                    raw_entries = fut.result()
+                    cleaned: dict[str, dict] = {}
+                    for key, entry in raw_entries.items():
+                        candidate = dict(entry) if isinstance(entry, dict) else {}
+                        candidate.setdefault("vendor", vendor)
+                        clean = _clean_entry(candidate)
+                        if clean is None:
+                            raise ValueError(f"非法价格条目: {key}")
+                        cleaned[str(key).lower()] = clean
+                    results[vendor] = (True, cleaned, "")
+                except Exception as exc:
+                    results[vendor] = (False, {}, f"{type(exc).__name__}: {exc}")
+        except (TimeoutError, FuturesTimeoutError):
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    path = Path(cache_path) if cache_path else price_cache_path()
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = {}
+    old_vendors = old.get("vendors") if isinstance(old, dict) else None
+    if not isinstance(old_vendors, dict):
+        old_vendors = {}
+
+    now = time.time()
+    book = copy.deepcopy(current_book)
+    vendor_rows = []
+    vendor_meta = dict(old_vendors)
+    ok = 0
+    for vendor, (name, url) in VENDOR_SOURCES.items():
+        success, entries, error = results.get(vendor, (False, {}, "TimeoutError: 请求超时"))
+        if success:
+            ok += 1
+            for key in [k for k, e in book.items() if e.get("vendor") == vendor]:
+                del book[key]
+            book.update(entries)
+            vendor_meta[vendor] = {"fetched_at": now, "source": url}
+        vendor_rows.append({"id": vendor, "name": name, "ok": success,
+                            "count": len(entries), "error": error, "url": url})
+
+    cache_saved = False
+    cache_error = ""
+    if ok:
+        try:
+            _write_price_cache(path, book, now, vendor_meta)
+            cache_saved = True
+        except OSError as exc:
+            cache_error = str(exc)
+
+    return {"ok": ok, "failed": len(VENDOR_SOURCES) - ok, "models": len(book),
+            "updated_at": now, "vendors": vendor_rows, "book": book,
+            "cache_saved": cache_saved, "cache_error": cache_error}
+
+
+def refresh_summary_text(res: dict) -> str:
+    parts = [f"{v['name']} {'✓' + str(v['count']) if v['ok'] else '✗'}"
+             for v in res.get("vendors", [])]
+    text = (f"定价更新：{res.get('ok', 0)}/{len(res.get('vendors', []))} 家成功，"
+            f"价表 {res.get('models', 0)} 个模型（{'、'.join(parts)}）")
+    if res.get("cache_error"):
+        text += f"；缓存写入失败: {res['cache_error']}"
+    return text
+
+
+def canonical_model(name: str) -> str:
+    key = (name or "").strip().lower()
+    return MODEL_ALIASES.get(key, key)
+
+
+def _is_local_host(host: str) -> bool:
+    """回环/私网/单标签主机名/mDNS 名称视为本地部署；除此之外都按自付 API 处理。"""
+    h = (host or "").strip().rstrip(".").lower()
+    if not h:
+        return False
+    if (h in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or h.endswith(".local")
+            or h.endswith(".localhost")):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return "." not in h
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+
+
+def load_model_endpoints(root: Path) -> dict[str, dict]:
+    """读取 <root>/models.json 的自定义端点，仅取 id/name/vendor/url，不保留 apiKey。
+
+    回环/私网地址视为本地部署（成本 0）；公网地址视为自付 API。
+    """
+    try:
+        data = json.loads((Path(root) / "models.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, dict] = {}
+    if not isinstance(data, list):
+        return out
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        host = ""
+        try:
+            host = (urlparse(str(item.get("url") or "")).hostname or "").lower()
+        except ValueError:
+            host = ""
+        out[mid.lower()] = {
+            "id": mid,
+            "name": str(item.get("name") or mid),
+            "vendor": str(item.get("vendor") or ""),
+            "host": host,
+            "local": _is_local_host(host),
+        }
+    return out
+
+
+def classify_model(model_raw: str, rmid: str, endpoints: dict[str, dict]
+                   ) -> tuple[str, str]:
+    """返回 (计费类别, 规范模型名)。
+
+    platform：WorkBuddy 平台路由调用；self_api：custom-local 指向公网自付端点；
+    local：custom-local 指向回环/私网本地部署（成本 0）。
+    """
+    rm = (rmid or "").strip()
+    if rm.lower().startswith("custom-local:"):
+        cid = rm.split(":", 1)[1].strip().lower()
+        ep = endpoints.get(cid)
+        mode = "local" if (ep and ep.get("local")) else "self_api"
+        return mode, canonical_model(cid)
+    return "platform", canonical_model(model_raw or rm)
 
 
 def load_session_meta(db_path: Path) -> tuple[dict, str | None]:
@@ -169,6 +632,8 @@ def parse_record(d: dict):
     pd = d.get("providerData") or {}
     ru = pd.get("rawUsage")
     model = pd.get("model") or ""
+    rmid = str(pd.get("requestModelId") or "")
+    mid = pd.get("messageId") or d.get("id")
     if isinstance(ru, dict) and "prompt_tokens" in ru:
         p = int(ru.get("prompt_tokens") or 0)
         h = int(ru.get("prompt_cache_hit_tokens") or 0)
@@ -184,13 +649,15 @@ def parse_record(d: dict):
         quota = ru.get("quota") or {}
         model = model or (quota.get("model") if isinstance(quota, dict) else "") or ""
         credit = ru.get("credit")
+        cw_raw = ru.get("prompt_cache_write_tokens") or ru.get("cache_creation_input_tokens") or 0
         return {
             "prompt": p, "hit": h, "miss": m, "output": o,
             "model": str(model),
-            "message_id": pd.get("messageId") or d.get("id"),
+            "message_id": mid,
             "credit": (float(credit) if isinstance(credit, (int, float))
                        and not isinstance(credit, bool) else None),
-            "external": str(pd.get("requestModelId") or "").startswith("custom-local:"),
+            "request_model_id": rmid,
+            "cache_write": int(cw_raw),
         }
     msg = d.get("message") or {}
     u = msg.get("usage") if isinstance(msg, dict) else None
@@ -201,9 +668,10 @@ def parse_record(d: dict):
         return {
             "prompt": p, "hit": h, "miss": p - h, "output": o,
             "model": str(model),
-            "message_id": pd.get("messageId") or d.get("id"),
+            "message_id": mid,
             "credit": None,
-            "external": str(pd.get("requestModelId") or "").startswith("custom-local:"),
+            "request_model_id": rmid,
+            "cache_write": int(u.get("cache_creation_input_tokens") or 0),
         }
     return None
 
@@ -277,9 +745,11 @@ def new_stat(sid: str) -> dict:
         "requests": 0, "all_requests": 0,
         "prompt": 0, "hit": 0, "miss": 0, "output": 0,
         "total": 0, "all_tokens": 0, "cost": 0.0,
-        "cost_wb": 0.0, "tokens_wb": 0,
+        "cost_wb": 0.0, "cost_api": 0.0,
+        "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
         "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
         "peak_requests": 0, "offpeak_requests": 0,
+        "unpriced": Counter(), "estimated": Counter(),
         "first_ts": None, "last_ts": None,
         "subagents": 0, "sub_requests": 0, "sub_tokens": 0, "sub_cost": 0.0,
     }
@@ -342,7 +812,7 @@ class Snapshot:
     # sid -> 子 agent id -> 日期 -> 当日用量，用于按任意日期范围准确聚合子 agent
     sub_daily: dict = field(default_factory=dict)
     sub_files: int = 0
-    # 含未计费模型的按日/按小时留档：sid -> day/hour -> {requests, tokens, models}
+    # 含全部模型（未计费/未定价均收录）的按日/按小时留档：sid -> day/hour -> {requests, tokens, models}
     all_daily_by_session: dict = field(default_factory=dict)
     all_hourly_by_session: dict = field(default_factory=dict)
     all_hourly_by_session_day: dict = field(default_factory=dict)
@@ -352,7 +822,7 @@ class Snapshot:
 class Context:
     args: object
     root: Path
-    prices: dict
+    price_book: dict
     price_source: str
     price_time: float
     meta: dict
@@ -362,12 +832,14 @@ class Context:
     since: date | None
     until: date | None
     holidays: set[str]
+    endpoints: dict = field(default_factory=dict)
 
 
 def new_daily() -> dict:
-    """按日期/小时聚合的桶。"""
+    """按日期/小时聚合的桶。cost=全部已定价调用；cost_wb=平台；cost_api=自付 API。"""
     return {"requests": 0, "prompt": 0, "hit": 0, "miss": 0, "output": 0,
-            "total": 0, "cost": 0.0, "cost_wb": 0.0, "tokens_wb": 0,
+            "total": 0, "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
+            "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
             "peak": 0, "offpeak": 0,
             "credit": 0.0, "credit_recs": 0, "no_credit": 0}
 
@@ -375,14 +847,15 @@ def new_daily() -> dict:
 def new_sub_day() -> dict:
     """子 agent 的单日桶：同时保留计费口径与全部模型/积分留档。"""
     return {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
-            "cost": 0.0, "cost_wb": 0.0, "tokens_wb": 0,
+            "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
+            "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
             "peak": 0, "offpeak": 0,
             "credit": 0.0, "credit_recs": 0, "no_credit": 0,
             "models": {}, "all_models": {}, "model_tokens": {}}
 
 
 def bucket_add(bucket: dict, rec: tuple, cost: float, peak: bool,
-               cost_wb: float | None = None) -> None:
+               cost_wb: float | None = None, cost_api: float = 0.0) -> None:
     bucket["requests"] += 1
     bucket["prompt"] += rec[1]
     bucket["hit"] += rec[2]
@@ -391,6 +864,7 @@ def bucket_add(bucket: dict, rec: tuple, cost: float, peak: bool,
     bucket["total"] += rec[1] + rec[4]
     bucket["cost"] += cost
     bucket["cost_wb"] += cost if cost_wb is None else cost_wb
+    bucket["cost_api"] += cost_api
     if peak:
         bucket["peak"] += 1
     else:
@@ -416,12 +890,16 @@ _FILE_CACHE: dict[str, FileScan] = {}
 _FILE_CACHE_LOCK = threading.RLock()
 
 
+def _file_cache_key(path: Path, capture_label: bool = False) -> str:
+    return f"{path}|label" if capture_label else str(path)
+
+
 def read_file_cached(path: Path, capture_label: bool = False) -> FileScan:
     try:
         st = path.stat()
     except OSError:
         return FileScan(("missing",), [], "", "")
-    key = f"{path}|label" if capture_label else str(path)
+    key = _file_cache_key(path, capture_label)
     sig = (st.st_mtime_ns, st.st_size)
     with _FILE_CACHE_LOCK:
         cached = _FILE_CACHE.get(key)
@@ -456,7 +934,8 @@ def read_file_cached(path: Path, capture_label: bool = False) -> FileScan:
             records.append((rec["model"] or "unknown", rec["prompt"], rec["hit"],
                             rec["miss"], rec["output"],
                             ts if isinstance(ts, int) else None,
-                            rec["message_id"], rec["credit"], rec["external"]))
+                            rec["message_id"], rec["credit"],
+                            rec["request_model_id"], rec["cache_write"]))
     fs = FileScan(sig, records, title, label)
     with _FILE_CACHE_LOCK:
         _FILE_CACHE[key] = fs
@@ -488,6 +967,9 @@ def collect(ctx: Context) -> Snapshot:
     sub_daily: dict[str, dict] = {}
     today = datetime.now(CN_TZ).date().isoformat()
     scanned: set[str] = set()
+    # 一次 collect 内绑定同一份价表/端点，避免扫描中途 GUI 换价表造成半旧半新
+    book = ctx.price_book
+    endpoints = ctx.endpoints
 
     def hour_slot(day_map: dict, key: str, hour: int, factory) -> dict:
         slots = day_map.get(key)
@@ -501,7 +983,9 @@ def collect(ctx: Context) -> Snapshot:
     def apply(records, targets, sid: str, seen: set,
               sub_days: dict | None = None) -> None:
         nonlocal usage_records
-        for model_raw, p_tok, hit, miss, out_tok, ts, mid, credit, external in records:
+        fallback = book.get("deepseek-flash") or BUILTIN_PRICE_BOOK["deepseek-flash"]
+        for (model_raw, p_tok, hit, miss, out_tok, ts, mid, credit,
+             rmid, cache_write) in records:
             if mid and mid in seen:
                 continue
             if ts is not None:
@@ -523,8 +1007,10 @@ def collect(ctx: Context) -> Snapshot:
             if mid:
                 seen.add(mid)
             usage_records += 1
-            model = model_raw.lower()
+            mode, canonical = classify_model(model_raw, rmid, endpoints)
             tokens = p_tok + out_tok
+            tok_key = {"platform": "tokens_wb", "self_api": "tokens_api",
+                       "local": "tokens_local"}[mode]
             if day:
                 slot = all_daily.setdefault(sid, {}).setdefault(
                     day, {"requests": 0, "tokens": 0, "models": {},
@@ -541,8 +1027,7 @@ def collect(ctx: Context) -> Snapshot:
                 mv[1] += tokens
                 # 全局日/小时桶：积分含所有模型（平台实际扣减），与计费列口径不同
                 gb = daily_total.setdefault(day, new_daily())
-                if not external:
-                    gb["tokens_wb"] += tokens
+                gb[tok_key] += tokens
                 if credit is None:
                     gb["no_credit"] += 1
                 else:
@@ -564,8 +1049,7 @@ def collect(ctx: Context) -> Snapshot:
                     hm[0] += 1
                     hm[1] += tokens
                     hb = hour_slot(hourly_by_day, day, hour, new_daily)
-                    if not external:
-                        hb["tokens_wb"] += tokens
+                    hb[tok_key] += tokens
                     if credit is None:
                         hb["no_credit"] += 1
                     else:
@@ -578,8 +1062,7 @@ def collect(ctx: Context) -> Snapshot:
                 sd["all_tokens"] += tokens
                 sd["all_models"][model_raw] = sd["all_models"].get(model_raw, 0) + 1
                 sd["model_tokens"][model_raw] = sd["model_tokens"].get(model_raw, 0) + tokens
-                if not external:
-                    sd["tokens_wb"] += tokens
+                sd[tok_key] += tokens
                 if credit is None:
                     sd["no_credit"] += 1
                 else:
@@ -590,30 +1073,43 @@ def collect(ctx: Context) -> Snapshot:
                 st["all_tokens"] += tokens
                 st["all_models"][model_raw] += 1
                 st["model_tokens"][model_raw] += tokens
-                if not external:
-                    st["tokens_wb"] += tokens
+                st[tok_key] += tokens
                 if credit is None:
                     st["no_credit_records"] += 1
                 else:
                     st["credit"] += credit
                     st["credit_records"] += 1
-            allowed = model in FLASH_MODELS or (
-                args.include_pro and model in ROUTED_PRO_MODELS
-            ) or args.all_models
-            if not allowed:
-                bucket = excluded.setdefault(sid, {}).setdefault(model_raw, Counter())
-                bucket["requests"] += 1
-                bucket["tokens"] += tokens
-                continue
-            rec = (model_raw, p_tok, hit, miss, out_tok, ts, mid)
+
+            entry = None if mode == "local" else book.get(canonical)
+            estimated = False
+            if mode != "local" and entry is None:
+                if args.all_models:
+                    entry = fallback
+                    estimated = True
+                else:
+                    bucket = excluded.setdefault(sid, {}).setdefault(model_raw, Counter())
+                    bucket["requests"] += 1
+                    bucket["tokens"] += tokens
+                    for st in targets:
+                        st["unpriced"][model_raw] += 1
+                    continue
             if args.peak == "all":
-                rate, peak = ctx.prices["peak"], True
+                peak = True
             elif args.peak == "off":
-                rate, peak = ctx.prices["offpeak"], False
+                peak = False
             else:
                 peak = is_peak(ts, ctx.holidays)
-                rate = ctx.prices["peak"] if peak else ctx.prices["offpeak"]
-            cost = (hit / 1e6 * rate[0] + miss / 1e6 * rate[1] + out_tok / 1e6 * rate[2])
+            cost = 0.0
+            if mode != "local" and entry is not None:
+                rate = entry["peak"] if (peak and entry.get("peak")) else entry
+                cost = (hit / 1e6 * rate["hit"] + miss / 1e6 * rate["miss"]
+                        + out_tok / 1e6 * rate["out"])
+                cw = entry.get("cache_write")
+                if cw and cache_write:
+                    cost += cache_write / 1e6 * float(cw.get("5m") or cw.get("1h") or 0.0)
+            cost_wb = cost if mode == "platform" else 0.0
+            cost_api = cost if mode == "self_api" else 0.0
+            rec = (model_raw, p_tok, hit, miss, out_tok, ts, mid)
             for st in targets:
                 st["requests"] += 1
                 st["models"][model_raw] += 1
@@ -623,8 +1119,10 @@ def collect(ctx: Context) -> Snapshot:
                 st["output"] += out_tok
                 st["total"] += tokens
                 st["cost"] += cost
-                if not external:
-                    st["cost_wb"] += cost
+                st["cost_wb"] += cost_wb
+                st["cost_api"] += cost_api
+                if estimated:
+                    st["estimated"][model_raw] += 1
                 st["peak_requests" if peak else "offpeak_requests"] += 1
                 if ts is not None:
                     st["first_ts"] = ts if st["first_ts"] is None else min(st["first_ts"], ts)
@@ -634,20 +1132,20 @@ def collect(ctx: Context) -> Snapshot:
                 sd["models"][model_raw] = sd["models"].get(model_raw, 0) + 1
                 sd["total"] += tokens
                 sd["cost"] += cost
-                if not external:
-                    sd["cost_wb"] += cost
+                sd["cost_wb"] += cost_wb
+                sd["cost_api"] += cost_api
                 sd["peak" if peak else "offpeak"] += 1
             if day:
                 bucket_add(daily_total.setdefault(day, new_daily()), rec, cost, peak,
-                           cost if not external else 0.0)
+                           cost_wb, cost_api)
                 bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
-                    day, new_daily()), rec, cost, peak, cost if not external else 0.0)
+                    day, new_daily()), rec, cost, peak, cost_wb, cost_api)
                 if hour is not None:
                     bucket_add(hour_slot(hourly_by_day, day, hour, new_daily),
-                               rec, cost, peak, cost if not external else 0.0)
+                               rec, cost, peak, cost_wb, cost_api)
                     bucket_add(hour_slot(hourly_by_session_day.setdefault(sid, {}),
                                          day, hour, new_daily), rec, cost, peak,
-                               cost if not external else 0.0)
+                               cost_wb, cost_api)
 
     for path in files:
         sid = path.stem
@@ -667,7 +1165,7 @@ def collect(ctx: Context) -> Snapshot:
             continue
         if fs.title and (not st["title"] or st["title"] == path.parent.name):
             st["title"] = fs.title
-        scanned.add(str(path))
+        scanned.add(_file_cache_key(path))
         apply(fs.records, [st], sid, seen)
 
         # 该会话自己拉起的子 agent（团队成员）
@@ -677,7 +1175,7 @@ def collect(ctx: Context) -> Snapshot:
             if sf.sig[0] in ("missing", "error"):
                 read_errors += 1
                 continue
-            scanned.add(str(sp))
+            scanned.add(_file_cache_key(sp, True))
             sub = new_stat(sp.stem)
             sub["title"] = sf.label or sf.title or sp.stem.replace("agent-", "")[:8]
             sub_days: dict[str, dict] = {}
@@ -717,11 +1215,14 @@ def collect(ctx: Context) -> Snapshot:
                   "cost", "peak_requests", "offpeak_requests",
                   "all_requests", "all_tokens", "subagents", "sub_requests",
                   "sub_tokens", "sub_cost", "credit", "credit_records",
-                  "no_credit_records", "cost_wb", "tokens_wb"):
+                  "no_credit_records", "cost_wb", "cost_api",
+                  "tokens_wb", "tokens_api", "tokens_local"):
             total[k] += s[k]
         total["models"].update(s["models"])
         total["all_models"].update(s["all_models"])
         total["model_tokens"].update(s["model_tokens"])
+        total["unpriced"].update(s["unpriced"])
+        total["estimated"].update(s["estimated"])
     hit_rate = 100 * total["hit"] / total["prompt"] if total["prompt"] else 0.0
     # 兼容字段：当日视图直接引用按日留档里的今天，不再单独维护一份
     today_hourly = hourly_by_day.get(today, {})
@@ -764,16 +1265,8 @@ def compute_delta(prev: Snapshot, cur: Snapshot) -> dict:
 
 
 def other_models(stat: dict) -> list[str]:
-    """会话里出现过的非 Flash 模型名（仅用于标注）。"""
-    return [m for m in stat.get("all_models", {}) if m.lower() not in FLASH_MODELS]
-
-
-def unbilled_models(stat: dict, args) -> list[str]:
-    """当前计价口径下不折算费用的模型；--all-models 时为空。"""
-    if getattr(args, "all_models", False):
-        return []
-    billed = FLASH_MODELS | (ROUTED_PRO_MODELS if getattr(args, "include_pro", False) else set())
-    return [m for m in stat.get("all_models", {}) if m.lower() not in billed]
+    """当前价表下无法定价、只统计标注的模型名。"""
+    return list(stat.get("unpriced") or {})
 
 
 def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
@@ -788,16 +1281,10 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
              f" 会话文件 : {snap.files} 个 jsonl + {snap.sub_files} 个子 agent / "
              f"{snap.usage_records:,} 条用量记录，"
              f"纳入计费 {len(rows)} 个会话 / {total['requests']:,} 次请求",
-             " 计价模型 : " + (
-                 "全部模型（非 Flash 按 Flash 价估算）" if args.all_models
-                 else "deepseek-flash 系列" + (" + deepseek-v4-pro" if args.include_pro else "")
-             ),
-             f" 价格来源 : {ctx.price_source}  |  时段模式: {args.peak}"]
-    p_off, p_pk = ctx.prices["offpeak"], ctx.prices["peak"]
-    lines.append(
-        f" 官网单价 : 元/百万 tokens  命中 {p_off[0]:g}/{p_pk[0]:g}  "
-        f"未命中 {p_off[1]:g}/{p_pk[1]:g}  输出 {p_off[2]:g}/{p_pk[2]:g}（闲时/高峰）"
-    )
+             " 计价模型 : 按实际模型动态计价（官方价表：缓存命中 / 未命中 / 输出）"
+             + ("；未定价模型按 Flash 价估算" if args.all_models else ""),
+             f" 价格来源 : {ctx.price_source}  |  时段模式: {args.peak}",
+             " 计价特例 : DeepSeek 分峰谷价；Kimi 另含缓存写入（5min/1h）"]
     if ctx.since or ctx.until:
         span_from = ctx.since.isoformat() if ctx.since else "最早"
         span_to = ctx.until.isoformat() if ctx.until else "最新"
@@ -815,10 +1302,10 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
     if args.list:
         for i, s in enumerate(rows, 1):
             top = s["models"].most_common(1)
-            label = top[0][0] if top else "未计费"
+            label = top[0][0] if top else "未定价"
             req = f"{s['requests']} 次请求"
             if not s["requests"] and s.get("all_requests"):
-                req = f"0 次计费 / {s['all_requests']} 次未计费"
+                req = f"0 次计费 / {s['all_requests']} 次未定价"
             lines.append(f" {i:>3}. {s['title']}  [{label}]  {req}")
     else:
         lines.append(
@@ -830,7 +1317,12 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
         shown = rows if args.top == 0 else rows[: args.top]
         for i, s in enumerate(shown, 1):
             r = 100 * s["hit"] / s["prompt"] if s["prompt"] else 0.0
-            mark = "!" if unbilled_models(s, args) else " "
+            if other_models(s):
+                mark = "!"
+            elif s.get("estimated"):
+                mark = "+"
+            else:
+                mark = " "
             lines.append(
                 f"{mark}{i:>3}  {pad(clip(s['title'], 28), 28)}  "
                 f"{pad(str(s['requests']), 7)}"
@@ -851,11 +1343,12 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
         lines.append(f" 整体缓存命中率 : {snap.hit_rate:.4f}%")
         lines.append(f" 峰/闲请求数   : {total['peak_requests']} / {total['offpeak_requests']}")
         lines.append(f" 折算费用合计 : {total['cost']:.4f} 元"
-                     + ("（含非 Flash 模型估算）" if args.all_models else ""))
-        gap = total["cost"] - total["cost_wb"]
-        if gap > 0.005:
-            lines.append(f" 其中平台调用 : {total['cost_wb']:.4f} 元（与积分对应；"
-                         f"另 {gap:.4f} 元来自自付 API 的 custom-local 调用）")
+                     + ("（未定价模型按 Flash 价估算）" if args.all_models else ""))
+        lines.append(f"   平台调用   : {total['cost_wb']:.4f} 元（与积分对应）")
+        if total.get("cost_api"):
+            lines.append(f"   自付 API   : {total['cost_api']:.4f} 元（custom-local 公网端点，按对应厂商价）")
+        if total.get("tokens_local"):
+            lines.append(f"   本地部署   : {total['tokens_local']:,} tokens（成本 0，不计入金额）")
         if total["credit_records"]:
             tail = f"（含全部模型的实际扣减，{total['no_credit_records']} 条无积分记录未计入）" \
                 if total["no_credit_records"] else "（含全部模型的实际扣减）"
@@ -867,27 +1360,23 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
                 f"{fmt_num(total['sub_tokens'])} tokens / {total['sub_cost']:.4f} 元"
             )
         agg: dict[str, dict] = {}
+        src = "estimated" if args.all_models else "unpriced"
         for s in rows:
-            for model, n in s["all_models"].items():
-                if model.lower() in FLASH_MODELS:
-                    continue
-                if args.include_pro and model.lower() in ROUTED_PRO_MODELS:
-                    continue
+            for model, n in (s.get(src) or {}).items():
                 a = agg.setdefault(model, {"requests": 0, "tokens": 0})
                 a["requests"] += n
-                a["tokens"] += s["model_tokens"][model]
+                a["tokens"] += s["model_tokens"].get(model, 0)
         if agg:
             parts = ", ".join(
                 f"{k} {v['requests']}次/{fmt_num(v['tokens'])}"
                 for k, v in sorted(agg.items(), key=lambda x: -x[1]["tokens"])
             )
-            tag = "已按 Flash 价估算" if args.all_models else "仅标注，未计费"
-            lines.append(f" 其他模型   : {parts}（{tag}）")
-        if any(unbilled_models(s, args) for s in rows):
-            if args.all_models:
-                lines.append(" ! 标记的会话使用过非 Flash 模型，已按 Flash 价估算（非真实成本）")
-            else:
-                lines.append(" ! 标记的会话使用过未定价模型，tokens 已统计、费用未计入")
+            tag = "已按 Flash 价估算" if args.all_models else "未定价，仅统计标注"
+            lines.append(f" 未定价模型 : {parts}（{tag}）")
+        if any(other_models(s) for s in rows):
+            lines.append(" ! 标记的会话使用过价表未覆盖的模型，tokens 已统计、费用未计入")
+        if any(s.get("estimated") for s in rows):
+            lines.append(" + 标记的会话含未定价模型，已按 Flash 价估算（非真实成本）")
         if any(s.get("no_credit_records") for s in rows):
             lines.append(" * 积分列带星号的会话有记录缺少 credit 字段，这部分未计入积分合计")
     if snap.read_errors:
@@ -896,10 +1385,11 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
     if watch:
         ts = datetime.fromtimestamp(snap.scanned_at, CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
         lines.append("-" * W)
+        price_note = ("价表更新于 " + datetime.fromtimestamp(
+            ctx.price_time, CN_TZ).strftime("%m-%d %H:%M")) if ctx.price_time else "使用内置价表"
         lines.append(
             f" 实时模式  : 每 {watch['interval']:g}s 刷新 | 第 {watch['round']} 次 | "
-            f"{ts} | 扫描 {snap.elapsed:.2f}s | 价格更新于 "
-            f"{datetime.fromtimestamp(ctx.price_time, CN_TZ).strftime('%H:%M:%S')} | Ctrl+C 退出"
+            f"{ts} | 扫描 {snap.elapsed:.2f}s | {price_note} | Ctrl+C 退出"
         )
         if delta is None:
             lines.append(" 本次增量  : 首次快照，从下一次刷新开始计算增量")
@@ -933,8 +1423,10 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
                             "peak_requests", "offpeak_requests", "cost_cny", "cost_wb_cny",
                             "sub_agents", "sub_requests", "sub_tokens", "sub_cost_cny",
                             "other_models", "credits", "credit_records",
-                            "no_credit_records"])
+                            "no_credit_records", "cost_api_cny", "tokens_api",
+                            "tokens_local"])
                 for s in rows:
+                    other = s.get("estimated") if args.all_models else s.get("unpriced")
                     w.writerow([s["sid"], s["title"], s["status"],
                                 ",".join(m for m, _ in s["models"].most_common()),
                                 s["requests"], s["prompt"], s["hit"], s["miss"],
@@ -944,25 +1436,29 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
                                 f"{s['cost']:.6f}", f"{s['cost_wb']:.6f}",
                                 s["subagents"], s["sub_requests"], s["sub_tokens"],
                                 f"{s['sub_cost']:.6f}",
-                                ";".join(f"{m}:{n}" for m, n in s["all_models"].items()
-                                         if m.lower() not in FLASH_MODELS),
+                                ";".join(f"{m}:{n}" for m, n in (other or {}).items()),
                                 f"{s['credit']:.4f}" if s["credit_records"] else "",
-                                s["credit_records"], s["no_credit_records"]])
+                                s["credit_records"], s["no_credit_records"],
+                                f"{s['cost_api']:.6f}", s["tokens_api"],
+                                s["tokens_local"]])
             msgs.append(f"CSV -> {Path(args.csv).resolve()}")
         except OSError as exc:
             msgs.append(f"[错误] CSV 导出失败: {exc}")
     if args.json:
         payload = {
             "version": VERSION, "root": str(ctx.root), "price_source": ctx.price_source,
-            "prices_cny_per_million": ctx.prices, "peak_mode": args.peak,
-            "model_scope": "all" if args.all_models else "deepseek-flash",
+            "price_book_cny_per_million": ctx.price_book, "peak_mode": args.peak,
+            "model_scope": "all_models_estimate" if args.all_models else "per_model",
             "since": ctx.since.isoformat() if ctx.since else None,
             "until": ctx.until.isoformat() if ctx.until else None,
             "scanned_at": snap.scanned_at,
             "total": {**{k: v for k, v in total.items()
-                         if k not in ("title", "models", "sid", "all_models", "model_tokens")},
+                         if k not in ("title", "models", "sid", "all_models", "model_tokens",
+                                      "unpriced", "estimated")},
                       "all_models": dict(total["all_models"]),
-                      "model_tokens": dict(total["model_tokens"])},
+                      "model_tokens": dict(total["model_tokens"]),
+                      "unpriced_models": dict(total["unpriced"]),
+                      "estimated_models": dict(total["estimated"])},
             "total_hit_rate_pct": round(snap.hit_rate, 4),
             "daily": snap.daily_total,
             "today": snap.today,
@@ -973,14 +1469,19 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
             },
             "sessions": [
                 {**{k: v for k, v in s.items()
-                    if k not in ("models", "all_models", "model_tokens")},
+                    if k not in ("models", "all_models", "model_tokens",
+                                 "unpriced", "estimated")},
                  "models": dict(s["models"]),
                  "all_models": dict(s["all_models"]),
                  "model_tokens": dict(s["model_tokens"]),
+                 "unpriced_models": dict(s.get("unpriced") or {}),
+                 "estimated_models": dict(s.get("estimated") or {}),
                  "subagents_detail": [
                      {"id": a["sid"], "name": a["title"],
                       "requests": a["requests"], "tokens": a["total"],
                       "cost_cny": round(a["cost"], 6),
+                      "cost_wb_cny": round(a.get("cost_wb", 0.0), 6),
+                      "cost_api_cny": round(a.get("cost_api", 0.0), 6),
                       "credits": round(a["credit"], 4),
                       "credit_records": a["credit_records"],
                       "no_credit_records": a["no_credit_records"],
@@ -1010,15 +1511,6 @@ def watch_loop(ctx: Context, interval: float, pause_on_exit: bool = False) -> in
     exports = ", ".join(p for p in (ctx.args.csv, ctx.args.json) if p)
     try:
         while True:
-            # 价格按间隔重新拉取，避免每轮都请求官网
-            if (not ctx.args.offline and ctx.args.price_refresh > 0
-                    and time.time() - ctx.price_time >= ctx.args.price_refresh):
-                try:
-                    ctx.prices = fetch_prices()
-                    ctx.price_source = "官网实时价格"
-                    ctx.price_time = time.time()
-                except Exception:
-                    pass
             snap = collect(ctx)
             delta = compute_delta(prev, snap) if prev else None
             round_no += 1
@@ -1049,17 +1541,14 @@ def watch_loop(ctx: Context, interval: float, pause_on_exit: bool = False) -> in
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="统计 WorkBuddy 各窗口会话的 token 用量，并按 deepseek-flash 官网价格换算费用",
+        description="统计 WorkBuddy 各窗口会话的 token 用量，按实际模型与各厂商官方定价动态折算费用",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例:\n"
             "  WorkBuddyTokenCost.exe                          默认：每 3 秒重扫，实时刷新（Ctrl+C 退出）\n"
             "  WorkBuddyTokenCost.exe --watch 1                 每秒重扫一次\n"
             "  WorkBuddyTokenCost.exe --once                    只扫描一次后退出（脚本/管道用）\n"
-            "  WorkBuddyTokenCost.exe --watch --title 交接       实时盯指定窗口\n"
-            "  WorkBuddyTokenCost.exe --watch --csv live.csv     每轮同步导出 CSV\n"
-            "  WorkBuddyTokenCost.exe --watch 2 --count 5        重扫 5 次后自动退出\n"
-            "  WorkBuddyTokenCost.exe --once --title 交接 --peak all   一次性，全部按高峰价\n"
+            "  WorkBuddyTokenCost.exe --once --update-pricing   先联网拉取各厂商官方定价，再出报表\n"
             "  WorkBuddyTokenCost.exe --once --offline --no-pause --top 0\n"
         ),
     )
@@ -1067,9 +1556,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="WorkBuddy 数据根目录，默认 ~/.workbuddy")
     ap.add_argument("--title", default="", help="只统计标题包含该关键词的会话")
     ap.add_argument("--all-models", action="store_true",
-                    help="纳入所有模型的会话（仍按 deepseek-flash 价格估算，结果标注为估算）")
+                    help="未定价模型按 deepseek-flash 价估算（结果标注为估算）")
     ap.add_argument("--include-pro", action="store_true",
-                    help="纳入 deepseek-v4-pro（官网说明其已路由至 Flash 并按 Flash 价计费）")
+                    help="已废弃（保留兼容）：deepseek-v4-pro 现按官方价单独计价")
     ap.add_argument("--exclude-current", action="store_true",
                     help="排除当前活跃窗口；默认统计全部窗口（含活跃窗口）")
     ap.add_argument("--peak", choices=("auto", "all", "off"), default="auto",
@@ -1078,7 +1567,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--until", default="", help="只统计该日期(YYYY-MM-DD)止的请求")
     ap.add_argument("--holidays", default="",
                     help="逗号分隔的法定节假日 YYYY-MM-DD，这些日期按闲时计价")
-    ap.add_argument("--offline", action="store_true", help="不联网，直接使用内置价格表")
+    ap.add_argument("--offline", action="store_true",
+                    help="不联网，只使用内置价表（不读在线更新缓存）")
+    ap.add_argument("--update-pricing", action="store_true",
+                    help="启动前手动联网拉取各模型厂商官方定价并更新本地价表")
     ap.add_argument("--top", type=int, default=20, help="表格显示前 N 个会话，0=全部（默认 20）")
     ap.add_argument("--watch", nargs="?", const=3.0, type=float, default=0.0, metavar="SEC",
                     help="实时刷新的间隔秒数（默认 3 秒；不带 --once 时即默认模式）")
@@ -1087,7 +1579,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--count", type=int, default=0,
                     help="实时模式重扫 N 次后退出（0=持续，默认 0）")
     ap.add_argument("--price-refresh", type=float, default=600.0, metavar="SEC",
-                    help="实时模式下重新拉取官网价格的间隔秒数（默认 600 秒）")
+                    help="已废弃（保留兼容）：价格仅在手动 --update-pricing 时更新")
     ap.add_argument("--csv", default="", help="导出逐会话明细到 CSV 文件（实时模式下每轮覆盖）")
     ap.add_argument("--json", default="", help="导出汇总结果为 JSON 文件（实时模式下每轮覆盖）")
     ap.add_argument("--list", action="store_true", help="只列出会话，不计算金额")
@@ -1108,29 +1600,33 @@ def main() -> int:
     if args.watch < 0 or args.count < 0:
         print("[错误] --watch / --count 不能为负数")
         return 2
+    if args.offline and args.update_pricing:
+        print("[错误] --offline 与 --update-pricing 不能同时使用")
+        return 2
     try:
         since, until = parse_date_bounds(args.since, args.until)
     except ValueError as exc:
         print(f"[错误] {exc}")
         return 2
 
-    if args.offline:
-        prices, price_source = dict(FALLBACK_PRICES), "内置价格表（离线）"
-    else:
-        try:
-            prices, price_source = fetch_prices(), "官网实时价格"
-        except Exception as exc:
-            prices = dict(FALLBACK_PRICES)
-            price_source = f"内置价格表（联网失败: {type(exc).__name__}）"
+    if args.update_pricing:
+        base_book, _, _ = load_price_book(use_cache=True)
+        res = refresh_price_book(base_book, timeout=10.0)
+        print(refresh_summary_text(res))
+        for vendor in res["vendors"]:
+            if not vendor["ok"]:
+                print(f"  [{vendor['name']}] {vendor['error']}")
+    price_book, price_source, price_time = load_price_book(use_cache=not args.offline)
     meta, meta_note = load_session_meta(root / "workbuddy.db")
     active_ids = load_active_ids(root / "sessions")
     ctx = Context(
-        args=args, root=root, prices=prices, price_source=price_source,
-        price_time=time.time(), meta=meta, meta_note=meta_note,
+        args=args, root=root, price_book=price_book, price_source=price_source,
+        price_time=price_time, meta=meta, meta_note=meta_note,
         active_ids=active_ids,
         excluded_active=active_ids if args.exclude_current else set(),
         since=since, until=until,
         holidays={s.strip() for s in args.holidays.split(",") if s.strip()},
+        endpoints=load_model_endpoints(root),
     )
 
     if not args.once:

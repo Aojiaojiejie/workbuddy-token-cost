@@ -73,7 +73,7 @@
 |---|---|
 | `MainWindow._range_label()` 与 `DetailWindow._range_label()` | 两个窗口各自持有 `range_key`，方法仅 3 行；抽公共函数收益低于耦合成本 |
 | `token_cost.fmt_num()` 与 `gui_app.fmt_tokens()` | 前者用于等宽控制台（1 位小数），后者用于界面（2 位小数），精度口径不同，不能直接合并 |
-| `MODEL_SHORT` 与 `FLASH_MODELS` | 前者是展示短名映射，后者是计费白名单，职责不同 |
+| `MODEL_SHORT` 与 `BUILTIN_PRICE_BOOK` / `MODEL_ALIASES` | 前者是展示短名映射，后者是官方价表与模型归一化，职责不同 |
 
 ## 八、依赖使用情况
 
@@ -91,9 +91,10 @@
 
 ## 九、剩余风险
 
-1. **定价页结构耦合**：`fetch_prices()` 依赖 `rowspan="6">价格` 与固定 `<td>` 结构，
-   官网改版会解析失败。现有保护：结构校验（6 行、1:2 关系、正数递增）+ 异常回落内置价表，
-   不会崩溃，但会静默使用旧价。建议官网调价时同步更新 `FALLBACK_PRICES` 与 `CHANGELOG`。
+1. **定价页结构耦合**：`VENDOR_PARSERS`（`parse_*` 系列）依赖各厂商官方页的表格结构（DeepSeek 峰谷 6 行、
+   智谱 GLM 表格、Kimi 行内文案、MiniMax Markdown 小节、腾讯混合云 Slate 表格），官网改版会解析失败。
+   现有保护：逐家结构校验 + 异常仅跳过该厂商、沿用旧价并提示，不会崩溃，但该厂商会暂时使用旧价。
+   建议官网调价时同步更新内置价表 `BUILTIN_PRICE_BOOK` 与 `CHANGELOG`，或在界面手动点击「更新定价」验证解析。
 2. **PySide6 动态属性**：Qt 槽函数、`paintEvent` 等由框架调用，静态引用计数偏低，已人工排除，
    未误删。
 3. **未覆盖 UI 交互的自动化测试**：`tests/` 覆盖数据层与资源路径；界面交互依赖

@@ -236,7 +236,7 @@ def _make_ctx(root):
     args = SimpleNamespace(title="", include_pro=False, all_models=False, peak="auto",
                            exclude_current=False, top=0, list=False, csv="", json="",
                            offline=True, price_refresh=0, watch=0.0, count=0)
-    return core.Context(args=args, root=root, prices=dict(core.FALLBACK_PRICES),
+    return core.Context(args=args, root=root, price_book=copy.deepcopy(core.BUILTIN_PRICE_BOOK),
                         price_source="test", price_time=0.0, meta={}, meta_note=None,
                         active_ids=set(), excluded_active=set(), since=None, until=None,
                         holidays=set())
@@ -689,7 +689,7 @@ def test_popup_single_day_summary_mentions_hourly(qapp):
 
 
 def _seed_hourly_day(root, today: date) -> date:
-    """构造历史单日 d 的分时数据：小时边界、同小时多条、子 agent、自付 API、未计费模型。"""
+    """构造历史单日 d 的分时数据：小时边界、同小时多条、子 agent、自付 API、未定价模型。"""
     d = today - timedelta(days=5)
     pdir = root / "projects" / "p"
     _write_jsonl(pdir / "alpha.jsonl", [
@@ -807,16 +807,25 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         win.on_metric_changed("cost")
         qapp.processEvents()
 
-        # 金额口径：仅平台调用时只算 cost_wb，小时柱合计同步
+        # 金额口径三态：仅平台 → 仅自付 API → 全部调用，小时柱合计同步
         win.toggle_cost_scope()
         qapp.processEvents()
-        assert win.scope_btn.text() == "仅 WB"
+        assert win.scope_btn.text() == "仅平台"
         assert sum(p["value"] for p in win.chart._points) == pytest.approx(
             truth.total["cost_wb"])
         assert win.chart_total.text() == f"¥{truth.total['cost_wb']:,.2f}"
         win.toggle_cost_scope()
         qapp.processEvents()
+        assert win.scope_btn.text() == "自付 API"
+        assert sum(p["value"] for p in win.chart._points) == pytest.approx(
+            truth.total["cost_api"])
+        assert truth.total["cost_api"] > 0
+        assert win.chart_total.text() == f"¥{truth.total['cost_api']:,.2f}"
+        win.toggle_cost_scope()
+        qapp.processEvents()
         assert win.scope_btn.text() == "全部调用"
+        assert sum(p["value"] for p in win.chart._points) == pytest.approx(
+            truth.total["cost"])
 
         # 与「今天」维度界面一致：同指标下颜色、样式、标题、24 点与轴标签格式相同
         snap_today = date.fromisoformat(snap.today)
@@ -848,7 +857,7 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         assert sorted(hours, key=int) == ["0", "9", "11", "14", "15", "23"]
         assert sum(h["cost"] for h in hours.values()) == pytest.approx(truth.total["cost"])
         assert sum(h["requests"] for h in hours.values()) == truth.total["requests"]
-        assert hours["9"]["requests"] == 3
+        assert hours["9"]["requests"] == 4   # alpha 2 + beta 1(flash) + beta 1(glm 已定价)
 
         # 详情窗口继承单日：主图/子图/明细均按小时
         win.open_detail(alpha)
@@ -860,7 +869,8 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         assert dhourly is True and dkeys == list(range(24)) and day_iso == day
         assert sorted(buckets) == [0, 9, 11, 14, 23]          # 11:00 含子 agent 的 1 次请求
         alpha_truth = next(r for r in truth.rows if r["sid"] == "alpha")
-        assert alpha_truth["cost"] > 10
+        # 该日 = today-5，可能落在周末（全闲时，约 ¥5.9）或工作日（含高峰，>¥10）
+        assert alpha_truth["cost"] > 5.5 and alpha_truth["requests"] == 6
         assert gui_app.sum_buckets(buckets, dkeys)["requests"] == alpha_truth["requests"]
         assert dlg.main_total.text() == gui_app.fmt_money(alpha_truth["cost"])
         assert dlg.range_meta.text() == f"· 按小时（{d:%m-%d}）"
@@ -973,13 +983,13 @@ def test_single_day_empty_multi_day_and_startup_bounds(qapp, tmp_path):
 
 
 def test_single_day_detail_unbilled_only_session(qapp, tmp_path):
-    """单日只有未计费模型（仅有积分）时：主图走空状态，明细按小时展示积分。"""
+    """单日只有未定价模型（仅有积分）时：主图走空状态，明细按小时展示积分。"""
     today = datetime.now(core.CN_TZ).date()
     d = today - timedelta(days=4)
     root = tmp_path / "wb"
     _write_jsonl(root / "projects" / "p" / "gamma.jsonl", [
         {"type": "ai-title", "content": "Gamma 任务"},
-        _usage(_ts(d, 13, 0), "g1", model="glm-5.3-flash", prompt=4000, hit=0,
+        _usage(_ts(d, 13, 0), "g1", model="unknown-model-x", prompt=4000, hit=0,
                out=500, credit=2.5),
     ])
     opts = SimpleNamespace(root=str(root), title="", interval=3600.0, offline=True,
@@ -1008,7 +1018,7 @@ def test_single_day_detail_unbilled_only_session(qapp, tmp_path):
         assert hourly and keys == list(range(24)) and day_iso == d.isoformat()
         assert buckets == {}
         assert dlg.main_total.text() == "¥0.00"
-        assert "未计费模型" in dlg.main_chart._empty
+        assert "未定价模型" in dlg.main_chart._empty
         assert len(dlg.main_chart._points) == 24
         assert dlg.tbl.rowCount() == 1
         assert dlg.tbl.item(0, 0).text() == f"{d.isoformat()} 13:00"

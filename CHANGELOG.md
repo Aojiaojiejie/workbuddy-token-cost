@@ -3,6 +3,44 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [5.6.0] - 2026-12-24
+
+### Added
+
+- **多厂商动态计价**：按每条记录的实际模型取对应厂商官方价（缓存命中 / 未命中 / 输出，元/百万 tokens），
+  取代原「只按 DeepSeek Flash 价、其余模型不计费」的写死口径。内置价表覆盖 DeepSeek（`deepseek-flash`、
+  `deepseek-v4-pro`）、智谱（`glm-5.3-flash` 等）、Kimi（`kimi-k3.2-flash`）、MiniMax（M4 / M3.1-Flash）、
+  腾讯混元（`hy4-flash`、`hy4`、`hy3`）。仅 DeepSeek 分峰谷价，仅 Kimi 含缓存写入（5min/1h）。
+- **手动「更新定价」按钮 / CLI `--update-pricing`**：并发拉取 DeepSeek、智谱、Kimi、MiniMax、腾讯混元
+  官方定价页，逐家校验后成功厂商整体替换价表、失败厂商沿用旧值；缓存写入
+  `%LOCALAPPDATA%\WorkBuddyTokenCost\pricing_cache.json`，不写入 `~/.workbuddy`。仅手动触发，
+  移除 GUI/CLI 的自动定时拉价；`--offline` 禁用更新按钮并只用内置价表。
+- **平台 / 自付 API / 本地部署三口径**：读取 `~/.workbuddy/models.json`（不读取 apiKey），公网自定义端点
+  按自付 API 计入 `cost_api`，回环/私网端点识别为本地部署（成本 ¥0、仅统计 `tokens_local`）。消费金额卡
+  开关扩为「全部调用 / 仅平台 / 自付 API」三态，主图、任务表、详情窗口同步。
+- **中途换模型逐条计价**：同会话混用模型、子 agent 使用其他模型均按各记录自身模型与时间戳计费，
+  日/时/会话桶与子 agent 按日桶全部新增 `cost_api`、`tokens_api`、`tokens_local`。
+- **导出与报表**：CSV 末尾新增 `cost_api_cny`、`tokens_api`、`tokens_local`；JSON 新增
+  `price_book_cny_per_million`、`unpriced_models`、`estimated_models`、`cost_api` 等字段；
+  CLI 报表分别列出平台调用、自付 API、本地部署 tokens 与未定价模型。
+- 测试：新增 `tests/test_pricing.py`（动态计价、混用模型、本机/自付分离、五家解析器夹具、缓存刷新回退、CLI）
+  与 `tests/test_pricing_gui.py`（更新定价按钮、离线禁用、三态口径与详情联动）。
+
+### Changed
+
+- 模型别名归一：`deepseek-v4.1-flash` / `deepseek-v4-flash` / `fast-model` → `deepseek-flash`；
+  `hy4-free`、`hy4-flash-free` → `hy4-flash`；`hy4.1-flash-free` 因官方页暂无独立报价保持未定价并标注。
+- `--all-models`（GUI「未定价模型按 Flash 估算」）仅作为未定价模型的兜底估算；`--include-pro` 与
+  `--price-refresh` 保留参数兼容但不再生效。
+- GUI 顶部第二行「模型范围」改为「计价范围」（按模型动态计价 / 未定价模型按 Flash 估算）；状态栏与右上角
+  显示价表来源、更新时间与模型数。
+
+### Fixed
+
+- 修复 `test_historical_single_day_shows_hourly_chart` 依赖「今天减 5 天必为工作日」的日期脆弱断言
+  （周末全闲时导致金额阈值失败），改为金额下限 + 请求数断言。
+- GUI 测试中仅未定价模型的场景改用未知模型，金额口径断言适配三态切换。
+
 ## [5.5.0] - 2026-12-21
 
 ### Added

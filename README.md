@@ -1,6 +1,6 @@
 # WorkBuddy Token 费用看板
 
-读取本机 WorkBuddy 的会话日志，按 DeepSeek 官方峰谷价格把 token 用量折算成人民币费用，
+读取本机 WorkBuddy 的会话日志，按每条记录实际使用的模型与对应厂商官方定价，把 token 用量折算成人民币费用，
 提供深色图形看板与命令行报表。**只读本地文件，不登录、不上传、不修改任何 WorkBuddy 数据。**
 
 ![费用看板](docs/images/dashboard.png)
@@ -11,11 +11,11 @@
 
 > 非官方工具，与 WorkBuddy、DeepSeek 无隶属或背书关系。费用为估算值，最终以官方账单为准。
 >
-> **适用范围**：内置价表只覆盖 DeepSeek 系列（开发者日常使用 `deepseek-v4.1-flash`，
-> 价格数据也仅针对该系列采集与校验）。默认只对 flash 系列计费；`hy3`、`hy4-free`、
-> `glm-5.3-flash`、`deepseek-v4-pro` 等其他模型的用量会**如实统计并标注**在会话上，
-> 但**不折算金额**（它们的定价尚未采集）。需要按 Flash 价粗估时用 `--all-models`，
-> 此时结果会明确标注为估算。
+> **适用范围与计价口径**：价表只取模型厂商官方定价页（DeepSeek、智谱、Kimi、MiniMax、腾讯混元），
+> 不采用第三方部署商或聚合平台的价格。内置价表覆盖日志中常见的 Flash / Pro / GLM / Kimi / Hy 模型；
+> 可在界面点击「更新定价」或 CLI 传 `--update-pricing` 手动联网拉取最新官方价格（不会自动联网）。
+> 官方页暂未覆盖的型号（如 `hy4.1-flash-free`）仍照常统计 token 与积分并明确标注为未定价，不折算金额；
+> 需要估算时可选用「未定价模型按 Flash 估算」。
 >
 > WorkBuddy 本身按**积分**计费，并不直接按 API 单价扣费。这里的人民币数字是把 token
 > 折算成等效 API 成本，用于横向比较和用量感知，不是你的实际支出，也不对应任何账单。
@@ -28,8 +28,16 @@
 - **子 agent 归集**：会话自己拉起的团队成员（`<会话>/subagents/agent-*.jsonl`）的用量
   会并入所属会话统计，主看板显示子 agent 数量，详情窗口可切换查看每个子 agent 的明细；
   子 agent 按日留档，详情里的子 agent 明细与合计随所选时间区间精确汇总。
-- **峰谷计价**：工作日的 9:00–12:00、14:00–18:00（北京时间）按高峰价，其余时段、
-  周末与指定节假日按闲时价；也可强制全高峰 / 全闲时。
+- **按模型动态计价**：每条请求按自己的模型取对应厂商官方价（缓存命中 / 未命中 / 输出，元/百万 tokens）；
+  同一任务中途换模型、子 agent 使用其他模型都会按记录分别计价。仅 DeepSeek 分峰谷（工作日的
+  9:00–12:00、14:00–18:00 北京时间按高峰价，其余时段、周末与 `--holidays` 按闲时价；也可强制全高峰 / 全闲时）；
+  Kimi 另含缓存写入（5min / 1h）；其他厂商按固定单价。
+- **手动更新定价**：工具栏「更新定价」按钮并发拉取 5 家厂商官方定价页，逐家校验后成功厂商整体替换价表，
+  失败厂商沿用旧价并在提示中列出；缓存写入 `%LOCALAPPDATA%\WorkBuddyTokenCost\pricing_cache.json`。
+  仅手动触发，不自动联网；`--offline` 模式按钮禁用并使用内置价表。
+- **平台 / 自付 API / 本地部署分开**：读取 `~/.workbuddy/models.json`（不读取 apiKey），公网自定义端点
+  按自付 API 计入 `cost_api`（按对应厂商官方价），回环/私网地址识别为本地部署（成本 ¥0，仅统计 token）；
+  平台路由模型计入 `cost_wb`，与积分对应。
 - **图形看板**：KPI 卡片、消费/请求/Tokens/积分 四指标切换、按小时或按天的柱状/面积图、
   任务明细表与近 7 日迷你柱。
 - **任意日期范围**：时间维度除「今天 / 近 7 天 / 近 30 天 / 全部」外，可打开双月日历
@@ -43,19 +51,22 @@
 - **积分口径**：直接读取 `providerData.rawUsage.credit`，按日/小时/任务统计平台实际扣减的
   积分；只有 `custom-local:` 自定义端点的请求不带该字段（平台未计费），留空并标注，
   不做猜测。
-- **金额双口径**：消费金额卡右上角的开关在「全部调用」与「仅 WorkBuddy」之间切换。
-  前者把你自付 API（`custom-local:`）的花费也算进来，后者只算平台计费调用，与积分一一对应。
+- **金额三口径**：消费金额卡右上角的开关在「全部调用」「仅平台」「自付 API」之间循环。
+  「全部调用」含平台 + 自付 API（本地部署始终 ¥0）；「仅平台」只算平台计费调用，与积分对应；
+  「自付 API」只算公网自定义端点。切换会同步主图、任务表费用列与详情窗口。
 - **积分效率**：KPI 行最后一格给出当前区间的「每 100 积分换到的 token」与「对应平台金额」，
   用来判断同样的积分买到多少上下文。
-- **模型标注**：每个会话标注实际用过的模型；出现非 Flash 模型时高亮标记并给出
-  各模型的请求数与 token 数（只标注，不单独计费）。
-- **多维筛选**：时间维度（预设 + 自定义日期范围）、模型范围、峰谷模式、标题搜索、排除当前活跃窗口。
+- **模型标注**：每个会话标注实际用过的模型并给出各模型的请求数与 token 数；
+  当前价表未覆盖的模型高亮标注为「未定价」，只统计不折算费用。
+- **多维筛选**：时间维度（预设 + 自定义日期范围）、计价范围（按模型动态计价 / 未定价按 Flash 估算）、
+  峰谷模式、标题搜索、排除当前活跃窗口。
 - **导出**：逐会话 CSV、含每日/分时聚合的 JSON；导出内容按当前所选时间区间重新采集，
   与界面口径一致；`sub_*` 字段是子 agent 的**子集**（已包含在父会话合计内），
-  `all_models` / `model_tokens` 含未计费模型。JSON 同时记录 `since` / `until` 边界，
-  以及按自然日的 24 小时分时桶 `hourly_by_day`。
+  `all_models` / `model_tokens` 含全部模型（未定价 / 本地部署）；CSV 末尾新增 `cost_api_cny`、`tokens_api`、`tokens_local`；
+  JSON 同时记录 `since` / `until` 边界、按自然日的 24 小时分时桶 `hourly_by_day` 与当前 `price_book_cny_per_million`。
 - **实时刷新**：默认 3 秒重扫，可调间隔、暂停、置顶；后台线程扫描不卡界面。
-- **离线兜底**：官网价格页不可达时回落到内置价格表，并明确标注来源。
+- **离线与回退**：`--offline` 只用内置价表且禁用更新按钮；单家拉取失败只回退该家旧值，
+  并在状态栏 / 提示中标注价表来源与更新时间。
 - **去重**：同一 `messageId` 只计一次，避免日志重放导致重复计费。
 
 ## 系统要求
@@ -113,14 +124,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -S
 
 | 区域 | 说明 |
 |---|---|
-| 顶部筛选条第一行 | 时间维度预设（今天 / 近 7 天 / 近 30 天 / 全部）、「日期范围」日历按钮；右侧为刷新、刷新间隔、暂停、导出 |
-| 顶部筛选条第二行 | 模型范围（仅 flash / 含 v4-pro / 全部模型估算）、峰谷模式、标题搜索、排除本窗口；右侧显示当前区间与天数 |
+| 顶部筛选条第一行 | 时间维度预设（今天 / 近 7 天 / 近 30 天 / 全部）、「日期范围」日历按钮；右侧为「更新定价」（手动联网拉取厂商官方定价）、刷新、刷新间隔、暂停、导出 |
+| 顶部筛选条第二行 | 计价范围（按模型动态计价 / 未定价模型按 Flash 估算）、峰谷模式（仅 DeepSeek 生效）、标题搜索、排除本窗口；右侧显示当前区间与天数 |
 | 日期范围弹层 | 点击「日期范围」打开双月日历：点选开始日与结束日（再次点击同一天即单日），支持翻月与「近 14 天 / 本月 / 上月 / 今年」快捷跨度；选中单日时摘要标注「按小时」；「应用」生效，「取消」或 Esc 关闭。「今天」之后的日期不可选 |
-| KPI 卡片 | 消费金额、API 请求次数、Tokens、缓存命中率、积分、每 100 积分；随所选时间区间联动 |
+| KPI 卡片 | 消费金额、API 请求次数、Tokens、缓存命中率、积分、每 100 积分；消费金额卡右上角切换「全部调用 / 仅平台 / 自付 API」口径；随所选时间区间联动 |
 | 主图表 | 消费 / 请求 / Tokens / 积分切换；「今天」预设与自定义单日按小时（00–23 时），其余按天；区间超过 120 天后自动按周聚合，约 120 周以上按月、再长按年聚合，提示区会标注当前粒度（KPI 与明细始终按完整区间统计） |
 | 任务明细 | 点击表头排序，点击行打开该任务的独立图表窗口；子 agent 数量与悬停明细按当前区间汇总 |
 | 任务详情窗口 | 自带时间维度与「日期范围」按钮；打开时继承主看板当前区间（含自定义单日起止日期），也可单独改选；今天或自定义单日时主图、请求/Tokens 子图与明细均按小时，其余按天；逐日明细、子 agent 明细与 KPI 均按该窗口所选区间计算 |
-| 底部状态栏 | 刷新轮次、扫描耗时、文件/记录数、价格来源 |
+| 底部状态栏 | 刷新轮次、扫描耗时、文件/记录数、价表来源与更新时间；右上角显示版本与价表模型数 |
+| 更新定价 | 工具栏「更新定价」按钮：后台并发拉取 DeepSeek / 智谱 / Kimi / MiniMax / 腾讯混元官方定价页，逐家校验并写入本地价表，完成后自动重新计价；`--offline` 模式禁用。仅手动触发，不会自动联网 |
 | 导出 | 右上角「导出」，可选 CSV 或 JSON；按当前时间区间重新采集并导出（全部 = 全量） |
 
 自定义区间生效时（示例 2026-11-25 → 2026-12-10，共 16 天）：
@@ -133,7 +145,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -S
 python gui_app.py --root "D:\data\.workbuddy" --range 30d --metric cost
 python gui_app.py --since 2026-11-01 --until 2026-11-15   # 启动即进入自定义日期范围
 python gui_app.py --detail 某个任务关键词        # 启动后直接打开该任务窗口
-python gui_app.py --offline --topmost            # 不联网取价 + 窗口置顶
+python gui_app.py --offline --topmost            # 只用内置价表（禁用更新定价）+ 窗口置顶
 ```
 
 ### 命令行
@@ -144,6 +156,7 @@ python gui_app.py --offline --topmost            # 不联网取价 + 窗口置�
 WorkBuddyTokenCost_CLI.exe --once --top 0                 # 全部会话，一次性报表
 WorkBuddyTokenCost_CLI.exe --watch 1 --title 交接          # 每秒刷新，只看标题含“交接”
 WorkBuddyTokenCost_CLI.exe --once --peak all --csv out.csv # 全按高峰价并导出
+WorkBuddyTokenCost_CLI.exe --once --update-pricing         # 先手动联网更新厂商定价，再出报表
 WorkBuddyTokenCost_CLI.exe --once --offline --json out.json
 ```
 
@@ -151,65 +164,71 @@ WorkBuddyTokenCost_CLI.exe --once --offline --json out.json
 |---|---|---|
 | `--root PATH` | `~/.workbuddy` | 数据根目录，需包含 `projects` 子目录；支持相对路径 |
 | `--title TEXT` | 空 | 只统计标题包含该关键词的会话 |
-| `--all-models` | 关 | 纳入所有模型（仍按 flash 价估算，报表标注） |
-| `--include-pro` | 关 | 纳入 `deepseek-v4-pro`（官网说明其按 flash 计费） |
+| `--all-models` | 关 | 未定价模型按 `deepseek-flash` 价估算（报表与界面标注为估算） |
+| `--include-pro` | 关 | 已废弃（保留兼容）：`deepseek-v4-pro` 现按官方价单独计价 |
 | `--exclude-current` | 关 | 排除 `sessions/*.json` 中的当前活跃窗口 |
-| `--peak auto\|all\|off` | `auto` | 按时间判峰谷 / 全高峰 / 全闲时 |
+| `--peak auto\|all\|off` | `auto` | 按时间判峰谷 / 全高峰 / 全闲时（仅对有峰谷价的 DeepSeek 生效） |
 | `--since YYYY-MM-DD` | 空 | 起始日期（含）；GUI 与 `--until` 同时提供时以自定义日期范围启动 |
 | `--until YYYY-MM-DD` | 空 | 结束日期（含）；早于 `--since` 时 CLI/GUI 均报错退出（返回码 2） |
 | `--holidays 日期,...` | 空 | 法定节假日，这些日期按闲时计价 |
-| `--offline` | 关 | 不联网，直接使用内置价格表 |
+| `--offline` | 关 | 不联网：只使用内置价表（不读在线更新缓存），且不可与 `--update-pricing` 同用 |
+| `--update-pricing` | 关 | 启动前手动联网拉取 5 家模型厂商官方定价并更新本地价表 |
 | `--top N` | 20 | 表格显示前 N 个会话，0 为全部 |
 | `--watch [SEC]` | 3 | 实时刷新间隔 |
 | `--once` | 关 | 只扫描一次后退出 |
 | `--count N` | 0 | 实时模式重扫 N 次后退出，0 为持续 |
-| `--price-refresh SEC` | 600 | 实时模式下重新拉取官网价格的间隔 |
+| `--price-refresh SEC` | 600 | 已废弃（保留兼容）：价格仅在 `--update-pricing` / 界面按钮时手动更新 |
 | `--csv PATH` / `--json PATH` | 空 | 导出逐会话明细 / 汇总结果 |
 | `--list` | 关 | 只列出会话，不计算金额 |
 | `--pause` / `--no-pause` | 自动 | 结束前是否等待回车 |
 
 ### 计价口径
 
-- 单位：人民币元 / 百万 tokens，顺序为（缓存命中输入、缓存未命中输入、输出）。
-- 内置价表（离线兜底）：
+- 单位：人民币元 / 百万 tokens，每档为（缓存命中输入、缓存未命中输入、输出）；每条请求按**自己的模型**取价。
+- 价表来源只用模型厂商官方定价页，不采用第三方部署商 / 聚合平台价格（官方页的限时免费、限时折扣、
+  缓存存储文字一律忽略，只取常规标价；按输入长度分档的模型——同名多行或条件列非单值——整名跳过、
+  保持未定价）：
 
-  | 时段 | 命中输入 | 未命中输入 | 输出 |
-  |---|---|---|---|
-  | 闲时 | 0.02 | 1.00 | 4.00 |
-  | 高峰 | 0.04 | 2.00 | 8.00 |
+  | 厂商 | 官方定价页 | 内置价表模型（命中 / 未命中 / 输出） |
+  |---|---|---|
+  | DeepSeek | `api-docs.deepseek.com/zh-cn/quick_start/pricing` | `deepseek-flash` 0.02/1/4（高峰 0.04/2/8）；`deepseek-v4-pro` 0.15/4.5/13.5（高峰 0.30/9/27） |
+  | 智谱 | `docs.bigmodel.cn/cn/guide/start/pricing` | `glm-5.3-flash` 0.23/0.8/2.8；`glm-5.3`、`glm-5.4` 2/8/28 |
+  | Kimi | `platform.kimi.com/docs/pricing/chat` | `kimi-k3.2-flash` 0.04/2/8，另缓存写入 5min 2 / 1h 4 |
+  | MiniMax | `platform.minimax.cn/docs/pricing/overview.md` | `minimax-m4` 0.30/5/20；`minimax-m4-highspeed` 0.60/10/40；`minimax-m3.1-flash` 0.10/1/4 |
+  | 腾讯混元 | `cloud.tencent.com/document/product/1823/130055` | `hy4-flash` 0.02/0.5/2；`hy4` 0.3/6/18；`hy3` 0.25/1/4 |
 
-- 高峰时段：北京时间工作日 9:00–12:00、14:00–18:00；周末与 `--holidays` 指定日期为闲时。
+- 特例：仅 DeepSeek 分峰谷价（北京时间工作日 9:00–12:00、14:00–18:00 为高峰；其余时段、周末与
+  `--holidays` 为闲时；`--peak all|off` 可强制，仅影响 DeepSeek）；仅 Kimi 有缓存写入价格
+  （usage 有 `prompt_cache_write_tokens` 时按 5min 档计）；其他厂商固定单价。
+- 模型名归一化：`deepseek-v4.1-flash` / `deepseek-v4-flash` / `fast-model` → `deepseek-flash`；
+  `hy4-free`、`hy4-flash-free` → `hy4-flash`；`custom-local:<id>` 取 `<id>` 查 `models.json`。
+  官方页暂无独立报价的型号（如 `hy4.1-flash-free`）保持未定价，只统计不折算并标注。
+- **平台 / 自付 API / 本地部署**：读取 `~/.workbuddy/models.json`（只取 `id/name/vendor/url`，不读取 apiKey）。
+  公网端点（如 `https://api.deepseek.com`）算自付 API，按对应厂商官方价计入 `cost_api`；
+  回环/私网/单标签主机名（如 `http://127.0.0.1:18180`、`http://myhost`）算本地部署，成本 ¥0，
+  仅统计 `tokens_local`；未登记的 `custom-local:` 端点无法判断归属，按自付 API 处理，若其模型 id 也不在价表
+  （如已删除配置的 `custom-local:qwen3.5`）则保持未定价。金额三口径：全部 = 平台 + 自付 API；
+  仅平台 = `cost_wb`；自付 API = `cost_api`。
+- 未定价模型只统计 token / 积分并在界面与报表中标注为「未定价」，不折算金额；`--all-models`
+  （GUI：未定价模型按 Flash 估算）按 `deepseek-flash` 价兜底估算并明确标注为估算。
+- 在线更新：`更新定价` 按钮 / `--update-pricing` 并发拉取上述 5 家官方页，逐家校验后成功厂商整体替换、
+  失败厂商沿用旧值；缓存写入 `%LOCALAPPDATA%\WorkBuddyTokenCost\pricing_cache.json`。历史费用按当前价表重算。
 - 时间区间：预设与自定义日期范围均按北京时间自然日归集，含首尾两天；自定义范围可选
   2000-01-01 至今天（含）；「今天」预设与自定义单日按小时展示（00–23 时，与今日维度同款
   柱状图），其余按天展示；区间超过 120 天后图表自动按周/月/年聚合（KPI、任务表与明细
   仍按完整区间统计）。
-- 默认只对 flash 系列（`deepseek-flash`、`deepseek-v4.1-flash`、`deepseek-v4-flash`、
-  `deepseek-v4-flash-vision-exp`）计费；其他模型（hy3 / hy4-free / glm 等）的请求数与
-  token 数照常统计并标注在会话上，只是不折算金额。
-- 联网时会校验官网价格结构（闲时:高峰 = 1:2、数值为正且递增），校验失败即回落内置表。
-- **价表只覆盖 DeepSeek 系列**：开发者日常使用 `deepseek-v4.1-flash` 开发与验证，只有该系列
-  有采集并校验过的价格。默认口径下其他模型只统计 token、不折算金额；只有显式传
-  `--all-models` 时才会按 DeepSeek 价格估算，那种结果仅能作量级参考，不能当作实际成本。
 - **积分与费用不是一回事**：WorkBuddy 按积分结算，本工具给出的是等效 API 成本，
   不是账单金额。把两者直接对比会得到错误结论。
-- **全部调用 vs 仅 WorkBuddy**：`custom-local:` 前缀的请求走你自付的 API，不产生平台积分。
-  「全部调用」把它们按模型名折算进金额，「仅 WorkBuddy」只统计平台调用——后者与积分同源，
-  两者的差额就是自付 API 那部分支出。开关只影响金额显示，不改变积分与 token 统计。
-- **积分口径**：`credit` 是平台逐请求记录的实际扣减，含所有模型（包括只标注不计费的
-  非 Flash 模型）。
-- **哪些记录没有积分**：只有 `requestModelId` 以 `custom-local:` 开头的请求没有 `credit`。
-  这类请求走本地/自建端点，不经过平台的计费链路，客户端没有可写的扣减；在表格里显示
-  `—`（整段都没有）或 `数字*`（部分缺失），悬停可看到条数，且不计入积分合计。本机实测
-  1,478 / 17,437 条（8.5%）属于这一类，全部是 `custom-local:deepseek-flash`（1,476）与
-  `custom-local:qwen3.5`（2），时间集中在 2026-10-30 至 2026-11-20。
-- **别把“没有积分”当成“没有费用”**：工具按模型名计费，`custom-local:deepseek-flash`
-  这类请求仍会折算进「费用」列——本机约占估算总额的 10%。如果你跑的是自建推理，这部分
-  金额偏保守（实际不产生 API 支出）；如果是自己付费的 API 代理，金额依然成立。工具不做
-  区分，也不据此调整数字。
+- **积分口径**：`credit` 是平台逐请求记录的实际扣减，含全部模型（包括未定价模型）。
+- **哪些记录没有积分**：只有 `requestModelId` 以 `custom-local:` 开头的自定义端点请求没有 `credit`。
+  在表格里显示 `—`（整段都没有）或 `数字*`（部分缺失），悬停可看到条数，且不计入积分合计。
+- **不要因为 custom 端点就没有费用**：自付 API 端点按对应厂商价计入「自付 API」口径；本地部署端点
+  成本为 0，但 token 仍计入总量。
 
 ### 数据与隐私
 
-- 程序只读 `~/.workbuddy`，不写入、不上传；无遥测、无账号体系。
+- 程序只读 `~/.workbuddy`，不写入、不上传；无遥测、无账号体系。`models.json` 仅读取 `id/name/vendor/url`，不读取 `apiKey`。
+- 在线更新的价表缓存写入 `%LOCALAPPDATA%\WorkBuddyTokenCost\pricing_cache.json`（删除即回退内置价表）；仅手动点击「更新定价」或传 `--update-pricing` 时联网访问 5 家厂商官方定价页。
 - 会话标题可能包含敏感信息；导出的 CSV/JSON 会带上标题，分享前请自行脱敏。
 - 仓库内的截图由 `scripts/make_demo_data.py` 生成的合成数据拍摄，不含真实会话。
 

@@ -138,7 +138,7 @@ foreach ($path in $forbidden) {
 # ---------------------------------------------------------------- version
 $productVersion = (Get-Item -LiteralPath $guiPath).VersionInfo.ProductVersion
 if (-not $productVersion) {
-    $productVersion = "5.5.0.0"
+    $productVersion = "5.6.0.0"
 }
 $parts = $productVersion.Split('.')
 $displayVersion = ($parts[0..([Math]::Min(2, $parts.Length - 1))] -join '.')

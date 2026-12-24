@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
 import sys
@@ -58,7 +59,7 @@ def make_ctx(tmp_path, args=None, **over) -> core.Context:
     (root / "projects").mkdir(parents=True, exist_ok=True)
     ctx = core.Context(
         args=args or make_args(), root=root,
-        prices=dict(core.FALLBACK_PRICES), price_source="test", price_time=0.0,
+        price_book=copy.deepcopy(core.BUILTIN_PRICE_BOOK), price_source="test", price_time=0.0,
         meta={}, meta_note=None, active_ids=set(), excluded_active=set(),
         since=None, until=None, holidays=set(),
     )
@@ -72,7 +73,7 @@ def test_parse_record_raw_usage():
     rec = core.parse_record(usage(0, "m1"))
     assert rec == {"prompt": 1000, "hit": 800, "miss": 200, "output": 100,
                    "model": "deepseek-v4.1-flash", "message_id": "m1",
-                   "credit": None, "external": False}
+                   "credit": None, "request_model_id": "", "cache_write": 0}
 
 
 def test_parse_record_cached_tokens_fallback():
@@ -103,7 +104,7 @@ def test_parse_record_message_usage():
     rec = core.parse_record(record)
     assert rec == {"prompt": 500, "hit": 100, "miss": 400, "output": 50,
                    "model": "glm-4.6", "message_id": "m3", "credit": None,
-                   "external": False}
+                   "request_model_id": "", "cache_write": 0}
 
 
 def test_parse_record_without_usage_returns_none():
@@ -307,29 +308,37 @@ def test_subagent_duplicate_message_id_counted_once(tmp_path):
     assert snap.rows[0]["subagents"] == 0   # 子 agent 没有独立用量，不单列
 
 
-def test_other_models_annotated_but_not_billed(tmp_path):
+def test_dynamic_pricing_annotates_only_unpriced_models(tmp_path):
     ctx = make_ctx(tmp_path)
     write_session(ctx.root, "mix", [
         usage(ts(2026, 11, 11, 10), "m1", model="deepseek-v4.1-flash"),
-        usage(ts(2026, 11, 11, 10), "m2", model="glm-5.3-flash", prompt=5000),
+        usage(ts(2026, 11, 11, 10), "m2", model="glm-5.3-flash", prompt=5000,
+              hit=0, out=500),
+        usage(ts(2026, 11, 11, 10), "m3", model="unknown-model-x"),
     ])
-    write_session(ctx.root, "only_glm", [
-        usage(ts(2026, 11, 11, 10), "g1", model="hy4-free", prompt=4000),
+    write_session(ctx.root, "only_hy", [
+        usage(ts(2026, 11, 11, 10), "g1", model="hy4-free", prompt=4000, hit=0, out=400),
     ])
 
     snap = core.collect(ctx)
 
     mix = next(r for r in snap.rows if r["sid"] == "mix")
-    assert mix["requests"] == 1
-    assert dict(mix["all_models"]) == {"deepseek-v4.1-flash": 1, "glm-5.3-flash": 1}
-    assert mix["model_tokens"]["glm-5.3-flash"] == 5100
-    assert mix["all_requests"] == 2
-    # 只用非 Flash 模型的会话仍然出现在列表里，费用为 0
-    glm = next(r for r in snap.rows if r["sid"] == "only_glm")
-    assert glm["requests"] == 0 and glm["cost"] == 0
-    assert glm["all_requests"] == 1
-    assert snap.total["requests"] == 1
-    assert core.other_models(glm) == ["hy4-free"]
+    # Flash 与 GLM 均按各自官方价计费；未知模型只标注
+    assert mix["requests"] == 2
+    assert mix["all_requests"] == 3
+    assert dict(mix["all_models"]) == {"deepseek-v4.1-flash": 1, "glm-5.3-flash": 1,
+                                       "unknown-model-x": 1}
+    assert core.other_models(mix) == ["unknown-model-x"]
+    assert "glm-5.3-flash" not in mix["unpriced"]
+    assert snap.excluded["mix"]["unknown-model-x"]["requests"] == 1
+    # hy4-free 映射到官方 hy4-flash 价（0.02 / 0.5 / 2.0），10:00 无峰谷区分
+    hy = next(r for r in snap.rows if r["sid"] == "only_hy")
+    assert hy["requests"] == 1 and hy["cost"] == pytest.approx(0.0028)
+    assert hy["cost_wb"] == pytest.approx(0.0028)
+    assert core.other_models(hy) == []
+    assert snap.total["requests"] == 3
+    assert snap.total["credit"] == 0
+    assert snap.total["no_credit_records"] == 4
 
 
 def test_all_model_daily_buckets_for_range_annotation(tmp_path):
@@ -360,10 +369,11 @@ def test_file_cache_invalidates_on_change(tmp_path):
 def test_list_mode_handles_unbilled_only_session(tmp_path):
     """--list 曾对 models 为空的会话取 most_common(1)[0] 越界。"""
     ctx = make_ctx(tmp_path, args=make_args(list=True))
-    write_session(ctx.root, "glm", [usage(ts(2026, 11, 11, 10), "g1", model="glm-5.3-flash")])
+    write_session(ctx.root, "mystery", [usage(ts(2026, 11, 11, 10), "g1",
+                                              model="unknown-model-x")])
     snap = core.collect(ctx)
     report = core.build_report(ctx, snap)
-    assert "未计费" in report
+    assert "未定价" in report
 
 
 def test_since_filter_keeps_in_range_subagent_with_shared_id(tmp_path):
@@ -403,7 +413,8 @@ def test_export_includes_subagent_fields(tmp_path):
     core.export_files(ctx, snap, quiet=True)
     head = (tmp_path / "o.csv").read_text(encoding="utf-8-sig").splitlines()[0]
     assert head.endswith("sub_agents,sub_requests,sub_tokens,sub_cost_cny,other_models,"
-                         "credits,credit_records,no_credit_records")
+                         "credits,credit_records,no_credit_records,"
+                         "cost_api_cny,tokens_api,tokens_local")
     payload = json.loads((tmp_path / "o.json").read_text(encoding="utf-8"))
     session = payload["sessions"][0]
     assert session["subagents_detail"][0]["name"] == "prism"
@@ -441,11 +452,11 @@ def test_zero_credit_is_recorded_not_missing(tmp_path):
     assert row["no_credit_records"] == 0
 
 
-def test_credits_include_unbilled_models(tmp_path):
-    """积分是平台实际扣减，非 Flash 模型也要计入（与费用口径不同）。"""
+def test_credits_include_unpriced_models(tmp_path):
+    """积分是平台实际扣减，未定价模型也要计入（与费用口径不同）。"""
     ctx = make_ctx(tmp_path)
-    write_session(ctx.root, "glm", [
-        usage(ts(2026, 11, 11, 10), "g1", model="glm-5.3-flash", credit=2.5),
+    write_session(ctx.root, "mystery", [
+        usage(ts(2026, 11, 11, 10), "g1", model="unknown-model-x", credit=2.5),
     ])
     snap = core.collect(ctx)
     row = snap.rows[0]
@@ -603,7 +614,7 @@ def test_collect_archives_hourly_for_every_day(tmp_path):
         usage(ts(2026, 11, 11, 10, 45), "a2", prompt=2000, hit=1000, out=500, credit=2.0),
         usage(ts(2026, 11, 11, 20, 5), "a3", model="deepseek-flash", prompt=300,
               hit=0, out=200, request_model_id="custom-local:deepseek-flash"),
-        usage(ts(2026, 11, 11, 22, 10), "a4", model="glm-5.3-flash", prompt=400, credit=3.0),
+        usage(ts(2026, 11, 11, 22, 10), "a4", model="unknown-model-x", prompt=400, credit=3.0),
         usage(ts(2026, 11, 12, 9, 30), "a5", prompt=1500, hit=1000, out=200, credit=1.5),
         usage(int(now.timestamp() * 1000), "a6", prompt=700, hit=500, out=70, credit=0.7),
     ])
@@ -630,7 +641,7 @@ def test_collect_archives_hourly_for_every_day(tmp_path):
     # 10:00 小时桶合并两条记录
     h10 = snap.hourly_total_by_day[day1][10]
     assert h10["requests"] == 2 and h10["prompt"] == 3000
-    # 未计费模型的积分仍进入 22:00 小时桶（与日桶口径一致）
+    # 未定价模型的积分仍进入 22:00 小时桶（与日桶口径一致）
     h22 = snap.hourly_total_by_day[day1][22]
     assert h22["credit"] == pytest.approx(3.0) and h22["requests"] == 0
     # 自付 API（custom-local）只计 cost，不计 cost_wb，且无积分记录
@@ -646,7 +657,7 @@ def test_collect_archives_hourly_for_every_day(tmp_path):
                 assert _hourly_sum(hours, field) == pytest.approx(
                     day_bucket[field]), (sid, day, field)
 
-    # 全模型小时留档与 all_daily 一致（含未计费模型与积分）
+    # 全模型小时留档与 all_daily 一致（含未定价/本地部署模型与积分）
     for sid, days in snap.all_daily_by_session.items():
         for day, slot in days.items():
             hours = snap.all_hourly_by_session_day[sid][day]

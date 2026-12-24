@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "workbuddy-token-cost"
-version = "5.5.0"
+version = "5.6.0"
 description = "Read-only token usage and cost dashboard for WorkBuddy sessions"
 readme = "README.md"
 requires-python = ">=3.10"
