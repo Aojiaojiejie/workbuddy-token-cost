@@ -3,6 +3,59 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [5.7.0] - 2026-12-24
+
+### Added
+
+- **模型视图（全部模型 / 单模型）**：主界面工具栏新增「模型视图」下拉，可在「全部模型」与单个规范模型间切换；
+  选中单模型后 KPI 六卡、主图、任务表、近 7 日迷你柱、任务详情窗口与导出全部只统计该模型，无需重扫日志。
+  别名归并到同一规范模型（`deepseek-v4.1-flash` / `deepseek-flash` / `fast-model` → `deepseek-flash`，
+  `hy4-free` / `hy4-flash-free` → `hy4-flash`）；未定价与本地部署模型同样可单独查看：
+  单模型视图的用量（请求、输入/输出/总 Token、命中率、峰谷、积分）按该模型全部记录统计，
+  费用仍只折算已定价记录（未定价模型费用列「未定价」、每 100 积分平台金额 `—`；本地部署 ¥0、
+  仅统计 `tokens_local`；开启「未定价按 Flash 估算」时显示估算费用并保留 estimated 计数）。
+- **价格变化窗口**：主界面「日期范围」旁新增「价格变化」入口，打开独立窗口：
+  - 主图（占据最大版区、最醒目）：按日展示 **100 积分折算金额（元/日）= 当日平台折算金额 ÷ 当日积分 × 100**
+    （仅平台口径；当日无积分记录留空为断点、不补零）；横轴日期、纵轴元/日，单序列带渐变面积、多模型多折线；
+  - 配套图表：每日积分消耗、每日平台折算金额、模型对比（区间平均 100 积分折算金额排名条）；
+  - KPI：区间平均 / 最高单日 / 最低单日 / 区间平台折算金额；可切换时间预设与自定义日期范围（双月日历），
+    可点选「全部模型」或最多 6 个可比模型对比（需同时有平台积分与平台折算金额、且非估算；`--all-models`
+    估算出的条目与未定价/本地部署模型不参与，并在筹码提示中列明），随主看板实时刷新。
+- **核心单模型留档**：`Snapshot` 新增 `model_daily_total`、`model_daily_by_session`、
+  `model_hourly_by_day`、`model_hourly_by_session_day`、`sub_model_daily`（单模型日/小时/会话/子 agent 桶），
+  按规范模型名预聚合；计费字段与 `daily_total` 逐字段可求和还原，另记 `all_*`（全部记录的真实用量）与
+  `estimated`；`new_model_bucket()`、`credit_value_per_100()`（零/负/非有限平台金额返回 `None`）统一口径。
+- **导出、CLI 与报表**：`collect()` 支持 `args.model_filter`（规范模型过滤，别名自动归一，占用 messageId 前过滤），
+  CLI 新增 `--model-filter MODEL`；过滤为未定价模型时，报表/CSV/JSON 的用量字段（请求、输入/输出/总 Token、
+  命中率、峰谷）按全部记录统计、费用不折算，与 GUI 模型视图一致；GUI 导出按当前模型视图重新采集
+  （CSV 仅该模型会话、JSON 新增 `model_filter`）；指定过滤时 CLI 报表输出「模型视图」行。
+- **GUI 基础组件**：多序列折线图 `MultiLineChart`（断点、孤立有效日绘为圆点、悬停逐序列气泡、单日多序列错行标值）、
+  横向排名条 `RankBars`、自动换行筹码布局 `FlowLayout`/`FlowHost`；GUI 参数解析抽为 `build_parser()`。
+- 测试：新增 `tests/test_model_view.py` 15 项（模型留档与全量一致、过滤器/别名/重复 messageId/CLI 与导出、
+  未定价模型过滤与导出/GUI 同口径及 JSON 各聚合层一致、模型视图 KPI/图表/表格/迷你柱与未定价/本地/估算分支、
+  详情窗口跟随与子 agent 单模型明细、导出过滤、价格变化窗口聚合/多模型对比/自定义与单日/空区间/无数据日断点/
+  无 eligible 模型/混合日无有效值/实时推送/上限/生命周期与 Esc、折线图像素级孤立点/单日多序列/悬停映射），合计 125 项。
+
+### Fixed
+
+- `MultiLineChart` 长区间（>48 点）孤立有效日因不连线而不可见、单日多序列标值重叠、点数多于像素时悬停索引错位。
+- 价格变化窗口：区间总额同时有金额与积分、但没有任何一天两者兼备时 `max([])` 崩溃（改为按无数据处理，展示 `—`）。
+- 价格变化窗口 Esc（`reject()`）不走 `closeEvent` 导致 `closed` 未发出、主窗口持有隐藏实例；改为 `reject()` 走 `close()` 并每次打开重新推快照。
+- 价格变化窗口在没有任何可比模型时首次不创建「全部模型」筹码（`_chip_sig` 初值与空元组相等）；初值改 `None`。
+- 估算模式（未定价按 Flash 估算）条目被误纳入价格对比；`eligible` 增加 `estimated == 0` 条件，并在筹码提示写明「非 Flash 估算」。
+- 未定价模型在 `--model-filter`/导出中的请求与 Token 曾为 0（与界面模型视图不一致）；过滤时用量按全部记录统计、费用不折算，
+  且 `daily` / `daily_by_session` / `hourly_by_day` / `hourly_by_session_day` 同步补齐流量（费用 0），
+  JSON 的 `total` / `sessions` / `daily` / `hourly_by_day` 各聚合层一致；报表头改「纳入统计」。
+- `credit_value_per_100` 对 NaN/Inf 与 `cost_wb <= 0` 返回 `None`，避免把未定价当成 0 元或让 `axis_scale` 崩溃。
+- 详情窗口子 agent 明细的「模型」列改用 `all_models`（未定价模型子 agent 不再显示 `—`）；详情空态与表格提示去重；
+  模型视图下子 agent/详情对旧快照缺字段访问统一加 `getattr` 兜底。
+
+### Changed
+
+- 模型简称补全并对易混淆模型区分（`GLM-5.3` 与 `GLM-5.3 Flash`、`GLM-5.4`、`Kimi K3.2`、`MiniMax M4`、
+  `Hy4 Flash`、`Hy4.1 Flash（未定价）` 等）。
+- 版本号 5.7.0（`VERSION`、`pyproject.toml`、`version_info.txt`、安装器与文档同步）。
+
 ## [5.6.0] - 2026-12-24
 
 ### Added

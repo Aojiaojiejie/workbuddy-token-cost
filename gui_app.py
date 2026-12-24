@@ -23,14 +23,14 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter,
     QPainterPath, QPalette, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QFileDialog,
-    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMenu, QMessageBox,
     QPushButton, QSizeGrip, QSizePolicy, QStyle, QStyledItemDelegate, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -59,6 +59,7 @@ GREEN = "#3DDC97"
 VIOLET = "#A78BFA"
 RED = "#FF6B6B"
 GRID = "#1F2631"
+DIM_BAR = "#56637A"      # 多模型对比时未选中模型的排名条颜色
 
 
 def qss() -> str:
@@ -227,6 +228,30 @@ QPushButton#primary:disabled {{
     background: #4A3A30; border-color: #4A3A30; color: #8C8078;
 }}
 
+QFrame#heroCard {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #1B2330, stop:0.55 {SURFACE}, stop:1 #241C17);
+    border: 1px solid rgba(255, 122, 47, 0.45);
+    border-radius: 12px;
+}}
+QLabel#heroTitle {{ color: {TEXT}; font-size: 15px; font-weight: 700; }}
+QLabel#heroValue {{ color: {ORANGE_2}; font-family: "{NUM}"; font-size: 26px; font-weight: 700; }}
+QLabel#heroSub {{ color: {MUTED}; font-size: 11px; }}
+QPushButton#modelChip {{
+    background: {SURFACE_2}; border: 1px solid {BORDER}; color: {TEXT_2};
+    border-radius: 10px; padding: 3px 10px; font-size: 11px;
+}}
+QPushButton#modelChip:hover {{ border-color: {BORDER_2}; color: {TEXT}; }}
+QPushButton#modelChip:checked {{
+    background: rgba(255, 122, 47, 0.16); border: 1px solid rgba(255, 122, 47, 0.55);
+    color: {ORANGE_2}; font-weight: 600;
+}}
+QPushButton#entryBtn {{
+    background: {SURFACE_2}; border: 1px solid rgba(255, 122, 47, 0.34); border-radius: 8px;
+    color: {ORANGE_2}; font-size: 11px; padding: 4px 11px;
+}}
+QPushButton#entryBtn:hover {{ background: rgba(255, 122, 47, 0.14); border-color: rgba(255, 122, 47, 0.55); }}
+
 QTableWidget {{
     background: transparent; border: none; gridline-color: transparent;
     font-size: 12px; color: {TEXT_2};
@@ -279,15 +304,20 @@ def font(family: str = FONT, size: int = 12, weight=QFont.Normal) -> QFont:
     return f
 
 
-MODEL_SHORT = {"deepseek-v4.1-flash": "v4.1-flash",
-               "deepseek-v4-flash": "v4-flash",
+MODEL_SHORT = {"deepseek-v4.1-flash": "flash",
+               "deepseek-v4-flash": "flash",
                "deepseek-flash": "flash",
                "deepseek-v4-pro": "v4-pro",
-               "hy4-free": "hy4", "hy3": "hy3",
-               "glm-5.3-flash": "GLM-5.3", "glm-5.3": "GLM-5.3",
-               "kimi-k3.2-flash": "K3.2",
-               "custom-local:qwen3.5": "qwen3.5",
-               "deepseek-v4-pro-qwen3.5-9b-mtp": "v4-pro-qwen3.5"}
+               "deepseek-v4-pro-qwen3.5-9b-mtp": "v4-pro-qwen3.5",
+               "glm-5.3-flash": "GLM-5.3 Flash", "glm-5.3": "GLM-5.3",
+               "glm-5.4": "GLM-5.4", "glm-5.3-flashx": "GLM-5.3 FlashX",
+               "glm-5.3-flashx-legal": "GLM-5.3 FlashX-L",
+               "kimi-k3.2-flash": "Kimi K3.2", "kimi-k3.1-pro": "Kimi K3.1 Pro",
+               "kimi-k3.1-pro-highspeed": "Kimi K3.1 Pro HS", "kimi-k3": "Kimi K3",
+               "minimax-m4": "MiniMax M4", "minimax-m4-highspeed": "MiniMax M4 HS",
+               "minimax-m3.1-flash": "MiniMax M3.1 Flash",
+               "hy4-flash": "Hy4 Flash", "hy4": "Hy4", "hy3": "Hy3",
+               "hy4.1-flash": "Hy4.1 Flash（未定价）"}
 
 
 def short_model(name: str) -> str:
@@ -296,11 +326,133 @@ def short_model(name: str) -> str:
     return MODEL_SHORT.get(name, name.replace("deepseek-", ""))
 
 
+MODEL_FILTER_ALL = "全部模型"
 COST_FIELDS = {"all": "cost", "wb": "cost_wb", "api": "cost_api"}
+# 价格变化窗口多模型对比用的固定色序（与主界面橙色聚合线区分）
+MODEL_PALETTE = [BLUE, VIOLET, GREEN, "#F2C14E", SKY, "#FF6B6B",
+                 "#5AD1C8", "#E879F9", "#9BE15D", "#FFB86B"]
 _RETIRED_UPDATERS: list = []
 SCOPE_LABELS = {"all": "全部调用", "wb": "仅平台", "api": "自付 API"}
 SCOPE_SHORT = {"all": "全部", "wb": "仅平台", "api": "自付 API"}
 SCOPE_NEXT = {"all": "wb", "wb": "api", "api": "all"}
+
+_MODEL_FLOAT_KEYS = {"cost", "cost_wb", "cost_api", "credit"}
+_MODEL_SUM_KEYS = ("requests", "prompt", "hit", "miss", "output", "total",
+                   "cost", "cost_wb", "cost_api", "tokens_wb", "tokens_api",
+                   "tokens_local", "peak", "offpeak", "credit", "credit_recs",
+                   "no_credit", "all_requests", "all_tokens", "estimated",
+                   "priced_requests", "all_prompt", "all_hit", "all_miss",
+                   "all_output", "all_peak", "all_offpeak")
+
+
+def sum_model_buckets(mapping: dict, keys) -> dict:
+    """按指定日期键汇总单模型桶；字段覆盖计费、三口径 tokens、积分与全量计数。"""
+    out = {k: (0.0 if k in _MODEL_FLOAT_KEYS else 0) for k in _MODEL_SUM_KEYS}
+    for key in keys:
+        b = mapping.get(key)
+        if not b:
+            continue
+        for k in _MODEL_SUM_KEYS:
+            out[k] += b.get(k, 0)
+    return out
+
+
+def model_view_bucket(bucket: dict) -> dict:
+    """把单模型留档桶转成「模型视图」显示桶。
+
+    用量字段（请求/输入/命中/未命中/输出/总 Token/峰谷）取该模型全部记录（含未定价与本地部署），
+    费用字段保持已计价口径（未定价不计费、本地部署 ¥0），并保留 priced_requests 供判断「未定价」。
+    """
+    if not bucket:
+        return {}
+    return {
+        "requests": bucket.get("all_requests", 0),
+        "prompt": bucket.get("all_prompt", 0),
+        "hit": bucket.get("all_hit", 0),
+        "miss": bucket.get("all_miss", 0),
+        "output": bucket.get("all_output", 0),
+        "total": bucket.get("all_tokens", 0),
+        "cost": bucket.get("cost", 0.0),
+        "cost_wb": bucket.get("cost_wb", 0.0),
+        "cost_api": bucket.get("cost_api", 0.0),
+        "tokens_wb": bucket.get("tokens_wb", 0),
+        "tokens_api": bucket.get("tokens_api", 0),
+        "tokens_local": bucket.get("tokens_local", 0),
+        "peak": bucket.get("all_peak", 0),
+        "offpeak": bucket.get("all_offpeak", 0),
+        "credit": bucket.get("credit", 0.0),
+        "credit_recs": bucket.get("credit_recs", 0),
+        "no_credit": bucket.get("no_credit", 0),
+        "all_requests": bucket.get("all_requests", 0),
+        "all_tokens": bucket.get("all_tokens", 0),
+        "priced_requests": bucket.get("requests", 0),
+        "estimated": bucket.get("estimated", 0),
+    }
+
+
+def view_buckets(mapping: dict) -> dict:
+    """把 {时间键: 单模型留档桶} 转成 {时间键: 显示桶}。"""
+    return {k: model_view_bucket(b) for k, b in (mapping or {}).items() if b}
+
+
+def model_overview(snap) -> list[dict]:
+    """快照内全部规范模型的累计概览（不按区间），供模型下拉与价格窗口筹码使用。"""
+    out = []
+    for model, days in (getattr(snap, "model_daily_total", None) or {}).items():
+        agg = sum_model_buckets(days, days.keys())
+        out.append({"model": model, **agg})
+    return out
+
+
+def sub_model_stats_in_range(snap, model: str, sid: str, dates) -> list[dict]:
+    """单模型视图下某会话的子 agent 明细（按模型留档与日期集合聚合）。"""
+    by_sub = ((getattr(snap, "sub_model_daily", None) or {}).get(model) or {}).get(sid) or {}
+    date_list = list(dates or [])
+    if not by_sub or not date_list:
+        return []
+    lo, hi = min(date_list), max(date_list)
+    known = {a["sid"]: a for a in (getattr(snap, "subagents", None) or {}).get(sid, [])}
+    out = []
+    for sub_id, days in by_sub.items():
+        agg = {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
+               "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
+               "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
+               "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
+               "peak_requests": 0, "offpeak_requests": 0}
+        models: Counter = Counter()
+        all_models: Counter = Counter()
+        model_tokens: Counter = Counter()
+        for d, slot in days.items():
+            if d < lo or d > hi:
+                continue
+            for k in ("requests", "all_requests", "total", "all_tokens",
+                      "cost", "cost_wb", "cost_api", "tokens_wb", "tokens_api",
+                      "tokens_local", "credit"):
+                agg[k] += slot.get(k, 0)
+            agg["peak_requests"] += slot.get("peak", 0)
+            agg["offpeak_requests"] += slot.get("offpeak", 0)
+            agg["credit_records"] += slot.get("credit_recs", 0)
+            agg["no_credit_records"] += slot.get("no_credit", 0)
+            for m, n in (slot.get("models") or {}).items():
+                models[m] += n
+            for m, n in (slot.get("all_models") or {}).items():
+                all_models[m] += n
+            for m, n in (slot.get("model_tokens") or {}).items():
+                model_tokens[m] += n
+        if not agg["all_requests"]:
+            continue
+        base = known.get(sub_id, {})
+        row = dict(base)
+        row.update(agg)
+        # 模型视图展示全部记录口径：未定价/本地用量也显示真实请求与 Token，费用仍按已计价字段
+        row["priced_requests"] = agg["requests"]
+        row["requests"] = agg["all_requests"]
+        row["total"] = agg["all_tokens"]
+        row.update({"sid": sub_id, "title": base.get("title") or sub_id,
+                    "models": models, "all_models": all_models,
+                    "model_tokens": model_tokens})
+        out.append(row)
+    return out
 
 
 def model_info(row: dict) -> tuple[str, list, list]:
@@ -877,15 +1029,21 @@ class EfficiencyCard(QFrame):
         lay.addStretch(1)
 
     def set_values(self, tokens_per_100, money_per_100):
-        if tokens_per_100 is None:
+        """tokens 或平台金额任一可为 None（如未定价模型只有 tokens、没有平台折算金额）。"""
+        if tokens_per_100 is None and money_per_100 is None:
             self.tok.setText("—")
             self.money.setText("—")
             self.setToolTip("当前范围没有可对应的积分")
             return
-        self.tok.setText(fmt_tokens(tokens_per_100))
-        self.money.setText(fmt_money(money_per_100))
-        self.setToolTip(f"每 100 积分对应 {fmt_tokens(tokens_per_100)} tokens，"
-                        f"平台金额 {fmt_money(money_per_100)}")
+        self.tok.setText(fmt_tokens(tokens_per_100) if tokens_per_100 is not None else "—")
+        self.money.setText(fmt_money(money_per_100) if money_per_100 is not None else "—")
+        tok_txt = fmt_tokens(tokens_per_100) if tokens_per_100 is not None else "—"
+        if money_per_100 is None:
+            tip = f"每 100 积分对应 {tok_txt} tokens；该模型未定价或没有平台折算金额"
+        else:
+            tip = (f"每 100 积分对应 {tok_txt} tokens，"
+                   f"平台金额 {fmt_money(money_per_100)}")
+        self.setToolTip(tip)
 
 
 class Segmented(QWidget):
@@ -961,6 +1119,83 @@ class ChevronCombo(QComboBox):
         p.drawLine(QPointF(cx - 4, cy - 2), QPointF(cx, cy + 2.5))
         p.drawLine(QPointF(cx, cy + 2.5), QPointF(cx + 4, cy - 2))
         p.end()
+
+
+class FlowLayout(QLayout):
+    """自动换行的横向布局（价格变化窗口的模型对比筹码用）。"""
+
+    def __init__(self, parent=None, spacing: int = 6):
+        super().__init__(parent)
+        self._items: list = []
+        self._spacing = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):  # noqa: N802 (Qt 命名)
+        self._items.append(item)
+        self.invalidate()
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):  # noqa: N802
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index):  # noqa: N802
+        item = self._items.pop(index) if 0 <= index < len(self._items) else None
+        if item is not None:
+            self.invalidate()
+        return item
+
+    def expandingDirections(self):  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):  # noqa: N802
+        return True
+
+    def heightForWidth(self, width):  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self):  # noqa: N802
+        size = QSize(0, 0)
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        x, y, line_h = rect.x(), rect.y(), 0
+        for item in self._items:
+            hint = item.sizeHint()
+            if x > rect.x() and x + hint.width() > rect.right() + 1:
+                x = rect.x()
+                y += line_h + self._spacing
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + self._spacing
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y()
+
+
+class FlowHost(QWidget):
+    """承载 FlowLayout 的容器：把高度交给布局按宽度自动换行计算。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        self.flow = FlowLayout(self, spacing=6)
+
+    def hasHeightForWidth(self):  # noqa: N802
+        return True
+
+    def heightForWidth(self, width):  # noqa: N802
+        return self.flow.heightForWidth(width)
 
 
 # ---------------------------------------------------------------- 日期范围选择
@@ -1645,6 +1880,320 @@ class TimeSeriesChart(QWidget):
                    int(Qt.AlignLeft | Qt.AlignVCenter), t2)
 
 
+class MultiLineChart(QWidget):
+    """多序列按日折线图（价格变化窗口主图）。
+
+    series: [{"name", "color", "values": [float | None, ...]}]；
+    None 表示当日无有效折算值，折线在该处断开，不补零。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._labels: list[str] = []
+        self._tips: list[str] = []
+        self._series: list[dict] = []
+        self._empty = "暂无数据"
+        self._unit = "¥"
+        self._hover = -1
+        self._plot = QRectF()
+        self._slot = 1.0
+        self.setMouseTracking(True)
+        self.setMinimumHeight(160)
+
+    def set_data(self, labels, tips, series, empty: str = "暂无数据", unit: str = "¥"):
+        self._labels = [str(x) for x in (labels or [])]
+        self._tips = [str(x) for x in (tips or self._labels)]
+        self._series = [dict(s) for s in (series or [])]
+        self._empty = empty
+        self._unit = unit
+        self._hover = -1
+        self.update()
+
+    def _values(self) -> list[float]:
+        out: list[float] = []
+        for s in self._series:
+            for v in s.get("values") or []:
+                if v is not None:
+                    out.append(float(v))
+        return out
+
+    def mouseMoveEvent(self, event):
+        if not self._values() or not self._plot.width():
+            return
+        x = event.position().x()
+        if x < self._plot.left() - 8 or x > self._plot.right() + 8:
+            if self._hover != -1:
+                self._hover = -1
+                self.update()
+            return
+        idx = int((x - self._plot.left()) / max(1e-6, self._slot))
+        idx = max(0, min(len(self._labels) - 1, idx))
+        if idx != self._hover:
+            self._hover = idx
+            self.update()
+
+    def leaveEvent(self, event):
+        if self._hover != -1:
+            self._hover = -1
+            self.update()
+
+    def _axis_fmt(self, top: float):
+        if top >= 100:
+            return lambda v: "0" if v <= 0 else f"{self._unit}{v:,.0f}"
+        if top >= 10:
+            return lambda v: "0" if v <= 0 else f"{self._unit}{v:.1f}"
+        if top >= 1:
+            return lambda v: "0" if v <= 0 else f"{self._unit}{v:.2f}"
+        return lambda v: "0" if v <= 0 else f"{self._unit}{v:.3f}"
+
+    def _paint_empty(self, p):
+        p.setFont(font(FONT, 12))
+        p.setPen(QColor(MUTED))
+        p.drawText(self.rect().adjusted(24, 0, -24, 0),
+                   int(Qt.AlignCenter | Qt.TextWordWrap), self._empty)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        w, h = self.width(), self.height()
+        vals = self._values()
+        n = len(self._labels)
+        if not vals or not n or max(vals) <= 0:
+            self._paint_empty(p)
+            p.end()
+            return
+        top, step = axis_scale(max(vals), 3)
+        ticks = [top, step * 2, step, 0.0]
+        fmt = self._axis_fmt(top)
+        f_axis = font(NUM, 10)
+        fm_axis = QFontMetrics(f_axis)
+        gutter = max(fm_axis.horizontalAdvance(fmt(t)) for t in ticks) + 14
+        left = min(max(gutter, 34.0), w * 0.22)
+        plot = QRectF(left, 10.0, max(20.0, w - left - 14.0), max(30.0, h - 10.0 - 26.0))
+        slot = plot.width() / n
+        self._plot, self._slot = plot, slot
+
+        p.setFont(f_axis)
+        for i, val in enumerate(ticks):
+            y = plot.top() + plot.height() * i / (len(ticks) - 1)
+            p.setPen(QPen(QColor(GRID), 1))
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            p.setPen(QColor(MUTED))
+            p.drawText(QRectF(0, y - 8, left - 10, 16),
+                       int(Qt.AlignRight | Qt.AlignVCenter), fmt(val))
+
+        f_x = font(NUM, 10)
+        fm_x = QFontMetrics(f_x)
+        p.setFont(f_x)
+        p.setPen(QColor(MUTED))
+        sample = max(fm_x.horizontalAdvance(lbl) for lbl in self._labels)
+        step_x = max(1, int(math.ceil((sample + 16) / max(1.0, slot))),
+                     int(math.ceil(n / 9)))
+        shown = set(range(0, n, step_x))
+        if n - 1 not in shown and (n - 1) % step_x > step_x / 2:
+            shown.add(n - 1)
+        for i in sorted(shown):
+            cx = plot.left() + slot * (i + 0.5)
+            text = self._labels[i]
+            tw = fm_x.horizontalAdvance(text)
+            x = min(max(cx - tw / 2, 0.0), w - tw)
+            p.drawText(QPointF(x, h - 6), text)
+
+        multi = len(self._series) > 1
+        for si, s in enumerate(self._series):
+            color = QColor(s.get("color") or ORANGE)
+            values = list(s.get("values") or [])
+            pts: list[QPointF | None] = []
+            for i in range(n):
+                v = values[i] if i < len(values) else None
+                pts.append(None if v is None else QPointF(
+                    plot.left() + slot * (i + 0.5),
+                    plot.bottom() - plot.height() * float(v) / top))
+            runs: list[list[QPointF]] = []
+            cur: list[QPointF] = []
+            for pt in pts:
+                if pt is None:
+                    if cur:
+                        runs.append(cur)
+                        cur = []
+                else:
+                    cur.append(pt)
+            if cur:
+                runs.append(cur)
+            for run in runs:
+                line = QPainterPath(run[0])
+                for a, b in zip(run, run[1:]):
+                    cx = (a.x() + b.x()) / 2
+                    line.cubicTo(QPointF(cx, a.y()), QPointF(cx, b.y()), b)
+                if not multi and len(run) >= 2:
+                    fill = QPainterPath(line)
+                    fill.lineTo(QPointF(run[-1].x(), plot.bottom()))
+                    fill.lineTo(QPointF(run[0].x(), plot.bottom()))
+                    fill.closeSubpath()
+                    grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
+                    c1 = QColor(color)
+                    c1.setAlpha(96)
+                    c2 = QColor(color)
+                    c2.setAlpha(5)
+                    grad.setColorAt(0.0, c1)
+                    grad.setColorAt(1.0, c2)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(grad)
+                    p.drawPath(fill)
+                p.setPen(QPen(color, 1.9 if multi else 2.3, Qt.SolidLine,
+                              Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                if len(run) >= 2:
+                    p.drawPath(line)
+                else:
+                    # 孤立有效日（前后均为断点）：无论点数多少都画成圆点，不能因不连线而消失
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(color)
+                    p.drawEllipse(run[0], 4.2, 4.2)
+            if n <= 48 or self._hover >= 0:
+                p.setPen(Qt.NoPen)
+                p.setBrush(color)
+                for pt in pts:
+                    if pt is not None:
+                        r = 5.0 if n == 1 else 2.6
+                        p.drawEllipse(pt, r, r)
+            if n == 1 and runs:
+                label = f"{self._unit}{float(values[0]):,.2f}"
+                f_v = font(NUM, 11, QFont.DemiBold)
+                fm_v = QFontMetrics(f_v)
+                p.setFont(f_v)
+                p.setPen(QColor(s.get("color") or TEXT))
+                if multi:
+                    # 多序列单日：同一日期所有序列重合，统一在绘图区左上角错行标注
+                    p.drawText(QRectF(plot.left() + 6, plot.top() + 2 + si * 15, 240, 15),
+                               int(Qt.AlignLeft | Qt.AlignVCenter),
+                               f"{s.get('name', '')}  {label}")
+                else:
+                    pt = runs[0][0]
+                    tw = fm_v.horizontalAdvance(label)
+                    p.drawText(QRectF(pt.x() - tw / 2 - 4, pt.y() - 26, tw + 8, 16),
+                               int(Qt.AlignCenter), label)
+
+        if 0 <= self._hover < n:
+            self._paint_hover(p, plot, slot, n)
+        p.end()
+
+    def _paint_hover(self, p, plot, slot, n):
+        idx = self._hover
+        x = plot.left() + slot * (idx + 0.5)
+        p.setPen(QPen(QColor(BORDER_2), 1, Qt.DashLine))
+        p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+        rows = []
+        for s in self._series:
+            values = s.get("values") or []
+            v = values[idx] if idx < len(values) else None
+            rows.append((s.get("name") or "",
+                         None if v is None else f"{self._unit}{float(v):,.2f}",
+                         s.get("color") or TEXT_2))
+        f_t = font(FONT, 11)
+        f_n = font(FONT, 11)
+        f_v = font(NUM, 11, QFont.DemiBold)
+        fm_t, fm_n, fm_v = QFontMetrics(f_t), QFontMetrics(f_n), QFontMetrics(f_v)
+        title = self._tips[idx] if idx < len(self._tips) else self._labels[idx]
+        pad, row_h = 11, 18
+        name_w = max(fm_n.horizontalAdvance(nm) for nm, _, _ in rows) + 14
+        val_w = max(fm_v.horizontalAdvance(val or "—") for _, val, _ in rows)
+        tw = max(fm_t.horizontalAdvance(title), name_w + val_w + 6) + pad * 2
+        th = 12 + 16 + len(rows) * row_h + 8
+        bx = x + 14 if x + 14 + tw <= self.width() - 4 else max(4.0, x - 14 - tw)
+        by = plot.top() + 6
+        p.setPen(QPen(QColor(BORDER_2), 1))
+        p.setBrush(QColor("#0F141C"))
+        p.drawRoundedRect(QRectF(bx, by, tw, th), 9, 9)
+        p.setFont(f_t)
+        p.setPen(QColor(TEXT_2))
+        p.drawText(QRectF(bx + pad, by + 8, tw - pad * 2, 16),
+                   int(Qt.AlignLeft | Qt.AlignVCenter), title)
+        for i, (nm, val, color) in enumerate(rows):
+            y = by + 28 + i * row_h
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(bx + pad + 3, y + row_h / 2), 3.2, 3.2)
+            p.setFont(f_n)
+            p.setPen(QColor(TEXT_2))
+            p.drawText(QRectF(bx + pad + 12, y, name_w, row_h),
+                       int(Qt.AlignLeft | Qt.AlignVCenter), nm)
+            p.setFont(f_v)
+            p.setPen(QColor(TEXT if val is not None else MUTED))
+            p.drawText(QRectF(bx + pad + 12 + name_w, y, tw - pad * 2 - 12 - name_w, row_h),
+                       int(Qt.AlignRight | Qt.AlignVCenter), val if val is not None else "—")
+
+
+class RankBars(QWidget):
+    """横向排名条：模型名 | 条形 | 数值；用于价格变化窗口的模型区间对比。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._rows: list[dict] = []
+        self._empty = "暂无数据"
+        self.setMinimumHeight(110)
+
+    def set_rows(self, rows, empty: str = "暂无数据"):
+        self._rows = list(rows or [])
+        self._empty = empty
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        w, h = self.width(), self.height()
+        if not self._rows:
+            p.setFont(font(FONT, 11))
+            p.setPen(QColor(MUTED))
+            p.drawText(self.rect().adjusted(12, 0, -12, 0),
+                       int(Qt.AlignCenter | Qt.TextWordWrap), self._empty)
+            p.end()
+            return
+        row_h, top_pad = 26.0, 4.0
+        max_rows = max(1, int((h - top_pad - 14) // row_h))
+        rows = self._rows[:max_rows]
+        max_v = max(float(r.get("value") or 0) for r in self._rows) or 1.0
+        name_w = min(max(78.0, w * 0.30), 128.0)
+        val_w = 76.0
+        bar_x = 6 + name_w + 6
+        bar_w = max(16.0, w - bar_x - val_w - 4)
+        for i, r in enumerate(rows):
+            y = top_pad + i * row_h
+            selected = bool(r.get("selected"))
+            color = QColor(r.get("color") or MUTED)
+            cy = y + row_h / 2
+            f_name = font(FONT, 11, QFont.DemiBold if selected else QFont.Normal)
+            fm = QFontMetrics(f_name)
+            p.setFont(f_name)
+            p.setPen(QColor(TEXT if selected else TEXT_2))
+            name = fm.elidedText(str(r.get("name") or ""), Qt.ElideRight, int(name_w))
+            p.drawText(QRectF(6, y, name_w, row_h),
+                       int(Qt.AlignLeft | Qt.AlignVCenter), name)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(SURFACE_2))
+            p.drawRoundedRect(QRectF(bar_x, cy - 5.5, bar_w, 11), 5.5, 5.5)
+            v = float(r.get("value") or 0)
+            if v > 0:
+                bw = max(3.0, bar_w * v / max_v)
+                c = QColor(color)
+                c.setAlpha(235 if selected else 130)
+                p.setBrush(c)
+                p.drawRoundedRect(QRectF(bar_x, cy - 5.5, min(bw, bar_w), 11), 5.5, 5.5)
+            p.setFont(font(NUM, 11, QFont.DemiBold if selected else QFont.Normal))
+            p.setPen(QColor(TEXT if selected else TEXT_2))
+            p.drawText(QRectF(bar_x + bar_w + 4, y, val_w - 4, row_h),
+                       int(Qt.AlignRight | Qt.AlignVCenter), str(r.get("text") or ""))
+        if len(self._rows) > max_rows:
+            p.setFont(font(FONT, 10))
+            p.setPen(QColor(MUTED))
+            p.drawText(QRectF(6, top_pad + max_rows * row_h, w - 12, 14),
+                       int(Qt.AlignLeft | Qt.AlignVCenter),
+                       f"… 另有 {len(self._rows) - max_rows} 个模型")
+        p.end()
+
+
 class SparkDelegate(QStyledItemDelegate):
     """表格里的"近 7 日"迷你柱状图。"""
 
@@ -1822,6 +2371,8 @@ class MainWindow(QWidget):
         self.sort_key = "cost"
         self.sort_rev = True
         self.cost_scope = "all"   # all=平台+自付 API, wb=仅平台, api=仅自付 API
+        self.model_filter = ""    # ""=全部模型汇总；否则为单个规范模型名
+        self._price_window = None
         self.rows: list[dict] = []
         self.view_rows: list[dict] = []
         self.details: dict = {}
@@ -1950,7 +2501,23 @@ class MainWindow(QWidget):
         self.range_btn = DateRangeButton()
         self.range_btn.clicked.connect(lambda *_: self.open_range_popup())
         row1.addWidget(self.range_btn)
+        self.trend_btn = QPushButton("价格变化")
+        self.trend_btn.setObjectName("entryBtn")
+        self.trend_btn.setCursor(Qt.PointingHandCursor)
+        self.trend_btn.setFixedHeight(30)
+        self.trend_btn.setToolTip(
+            "打开「价格变化」窗口：按日查看 100 积分折算金额（元/日 = 当日平台折算金额 ÷ 当日积分 × 100），"
+            "支持自定义日期范围与多模型对比")
+        self.trend_btn.clicked.connect(lambda *_: self.open_price_window())
+        row1.addWidget(self.trend_btn)
         row1.addStretch(1)
+
+        row1.addWidget(self._muted("模型视图"))
+        self.model_box = ChevronCombo([MODEL_FILTER_ALL])
+        self.model_box.setFixedWidth(170)
+        self.model_box.setToolTip("查看全部模型汇总，或选择单个模型仅查看该模型的数据（KPI / 图表 / 任务表 / 详情 / 导出联动）")
+        self.model_box.currentTextChanged.connect(self.on_model_changed)
+        row1.addWidget(self.model_box)
 
         self.price_btn = QPushButton("更新定价")
         self.price_btn.setObjectName("toggle")
@@ -2076,6 +2643,63 @@ class MainWindow(QWidget):
             self._refresh_all()
             self._refresh_details()
 
+    def on_model_changed(self, text: str):
+        """模型视图：全部模型汇总 / 单个模型；只切换读取的留档，不重扫日志。"""
+        self.model_filter = "" if text == MODEL_FILTER_ALL else text
+        if self.last_snap:
+            self._refresh_all()
+            self._refresh_details()
+
+    def _sync_model_options(self, snap):
+        """按快照动态刷新模型下拉项，保留当前选中；选中模型消失时回到全部模型。"""
+        models = []
+        for item in model_overview(snap):
+            if item["all_requests"] > 0:
+                models.append((item["model"], item["all_requests"], item["all_tokens"]))
+        models.sort(key=lambda x: (-x[1], x[0]))
+        labels = [MODEL_FILTER_ALL] + [m for m, _, _ in models]
+        current = [self.model_box.itemText(i) for i in range(self.model_box.count())]
+        self.model_box.blockSignals(True)
+        if current != labels:
+            self.model_box.clear()
+            self.model_box.addItems(labels)
+        for i, (m, req, tok) in enumerate(models, 1):
+            self.model_box.setItemData(
+                i, f"{m}\n累计 {req:,} 次请求 · {fmt_tokens(tok)} tokens（全部时间）",
+                Qt.ToolTipRole)
+        if self.model_filter and self.model_filter in labels:
+            self.model_box.setCurrentText(self.model_filter)
+        else:
+            if self.model_filter:
+                self.model_filter = ""
+            self.model_box.setCurrentIndex(0)
+        self.model_box.blockSignals(False)
+
+    # ---------- 价格变化窗口
+    def open_price_window(self):
+        if not self.last_snap:
+            self.toast("正在扫描本地会话，请稍后再打开价格变化")
+            return
+        win = self._price_window
+        if win is None:
+            win = PriceChangeWindow(self)
+            win.closed.connect(lambda w=win: self._forget_price_window(w))
+            self._price_window = win
+            scr = QApplication.screenAt(self.frameGeometry().center()) \
+                or QApplication.primaryScreen()
+            avail = scr.availableGeometry()
+            win.move(avail.left() + max(8, (avail.width() - win.width()) // 2),
+                     avail.top() + max(8, (avail.height() - win.height()) // 2))
+        win.set_snapshot(self.last_snap)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _forget_price_window(self, win):
+        if self._price_window is win:
+            self._price_window = None
+        win.deleteLater()
+
     # ---------- 主图表
     def _build_chart_card(self):
         card = QFrame()
@@ -2181,7 +2805,7 @@ class MainWindow(QWidget):
             all_models=False, include_pro=False, exclude_current=False,
             peak="auto", since="", until="", holidays="", offline=self.opts.offline,
             top=0, csv="", json="", list=False, pause=False, no_pause=True,
-            watch=0.0, once=True, count=0, price_refresh=600.0,
+            watch=0.0, once=True, count=0, price_refresh=600.0, model_filter="",
         )
         root = Path(self.opts.root).expanduser().resolve()
         price_book, source, price_time = core.load_price_book(
@@ -2394,7 +3018,9 @@ class MainWindow(QWidget):
         elif rng == "30d":
             start = today - timedelta(days=29)
         else:
-            days = sorted(snap.daily_total)
+            source = ((getattr(snap, "model_daily_total", None) or {})
+                      .get(self.model_filter, {}) if self.model_filter else snap.daily_total)
+            days = sorted(source)
             if not days:
                 return []
             start = date.fromisoformat(days[0])
@@ -2405,15 +3031,31 @@ class MainWindow(QWidget):
         return single_day_iso(self.range_key, self.custom_start, self.custom_end, snap.today)
 
     def _range_source(self, snap):
-        """返回 (总桶映射, 会话桶映射, keys, 是否按小时)。"""
+        """返回 (总桶映射, 会话桶映射, keys, 是否按小时)；模型视图下取该模型留档的显示桶。"""
+        mf = self.model_filter
         day = self._hourly_day(snap)
         if day:
+            if mf:
+                raw_total = ((getattr(snap, "model_hourly_by_day", None) or {})
+                             .get(mf) or {}).get(day, {})
+                raw_by = (getattr(snap, "model_hourly_by_session_day", None) or {}).get(mf) or {}
+                by_sid = {sid: view_buckets(days[day])
+                          for sid, days in raw_by.items() if day in days}
+                return view_buckets(raw_total), by_sid, list(range(24)), True
             total, by_sid, _ = hourly_view(snap, day)
             return total, by_sid, list(range(24)), True
         keys = self._day_keys(snap, self.range_key)
+        if mf:
+            raw_total = ((getattr(snap, "model_daily_total", None) or {}).get(mf) or {})
+            raw_by = (getattr(snap, "model_daily_by_session", None) or {}).get(mf) or {}
+            return (view_buckets(raw_total),
+                    {sid: view_buckets(days) for sid, days in raw_by.items()},
+                    keys, False)
         return snap.daily_total, snap.daily_by_session, keys, False
 
     def _range_rows(self, snap) -> list[dict]:
+        if self.model_filter:
+            return self._model_range_rows(snap, self.model_filter)
         if self.range_key == "all":
             out = []
             for s in snap.rows:
@@ -2459,6 +3101,63 @@ class MainWindow(QWidget):
             out.append(row)
         return out
 
+    def _model_range_rows(self, snap, mf: str) -> list[dict]:
+        """模型视图下的任务表行：该模型在当前区间内的全部用量 + 已计价费用。"""
+        day = self._hourly_day(snap)
+        base_by_sid = {s["sid"]: s for s in snap.rows}
+        if day:
+            raw_by = ((getattr(snap, "model_hourly_by_session_day", None) or {})
+                      .get(mf) or {})
+            raw_map = {sid: days[day] for sid, days in raw_by.items() if day in days}
+            keys_for = {sid: list(range(24)) for sid in raw_map}
+            dates_for = {sid: [day] for sid in raw_map}
+        else:
+            raw_map = (getattr(snap, "model_daily_by_session", None) or {}).get(mf) or {}
+            if self.range_key == "all":
+                keys_for = {sid: sorted(days) for sid, days in raw_map.items()}
+            else:
+                keys = self._day_keys(snap, self.range_key)
+                keys_for = {sid: keys for sid in raw_map}
+            dates_for = keys_for
+        out = []
+        for sid, raw_days in raw_map.items():
+            base = base_by_sid.get(sid)
+            if base is None:
+                continue
+            keys = keys_for[sid]
+            raw = sum_model_buckets(raw_days, keys)
+            if not raw["all_requests"]:
+                continue
+            agg = sum_model_buckets(view_buckets(raw_days), keys)
+            row = dict(base)
+            for k in ("requests", "prompt", "hit", "miss", "output", "total",
+                      "cost", "cost_wb", "cost_api", "tokens_wb", "tokens_api",
+                      "tokens_local"):
+                row[k] = agg[k]
+            row["peak_requests"] = agg["peak"]
+            row["offpeak_requests"] = agg["offpeak"]
+            row["credit"] = agg["credit"]
+            row["credit_records"] = agg["credit_recs"]
+            row["no_credit_records"] = agg["no_credit"]
+            all_req = raw["all_requests"]
+            priced_req = raw["requests"]
+            unpriced_n = max(0, all_req - priced_req)
+            row["models"] = Counter({mf: agg["requests"]})
+            row["all_models"] = Counter({mf: all_req})
+            row["model_tokens"] = Counter({mf: raw["all_tokens"]})
+            row["all_requests"] = all_req
+            row["all_tokens"] = raw["all_tokens"]
+            row["priced_requests"] = priced_req
+            row["unpriced"] = Counter({mf: unpriced_n}) if unpriced_n else Counter()
+            row["estimated"] = Counter({mf: raw["estimated"]}) if raw["estimated"] else Counter()
+            sub_list = sub_model_stats_in_range(snap, mf, sid, dates_for[sid])
+            row["_subs"] = sub_list
+            row["sub_in_range"] = len(sub_list)
+            row["sub_requests"] = sum(a["requests"] for a in sub_list)
+            row["sub_tokens"] = sum(a["total"] for a in sub_list)
+            row["sub_cost"] = sum(a["cost"] for a in sub_list)
+            out.append(row)
+        return out
 
     def on_snapshot(self, payload, keep_prev: bool = False):
         snap, round_no = payload
@@ -2469,6 +3168,12 @@ class MainWindow(QWidget):
         for dlg in list(self.details.values()):
             try:
                 dlg.set_snapshot(snap)
+            except Exception:
+                pass
+        pw = self._price_window
+        if pw is not None:
+            try:
+                pw.set_snapshot(snap)
             except Exception:
                 pass
         if not keep_prev:
@@ -2493,6 +3198,7 @@ class MainWindow(QWidget):
         snap = self.last_snap
         if not snap:
             return
+        self._sync_model_options(snap)
         self._sync_range_controls()
         total_map, _, keys, hourly = self._range_source(snap)
         agg = sum_buckets(total_map, keys)
@@ -2502,7 +3208,12 @@ class MainWindow(QWidget):
         self.redraw_table()
 
     def _other_totals(self, rows: list[dict]) -> tuple[int, int]:
-        """区间内未定价模型（仅统计标注）的请求数与 token 数。"""
+        """未定价模型（不计入 KPI 主值）的请求数与 token 数。
+
+        模型视图下主值已包含该模型全部记录（含未定价），故不再另计。
+        """
+        if self.model_filter:
+            return 0, 0
         req = tok = 0
         for s in rows:
             toks = s.get("model_tokens") or {}
@@ -2527,11 +3238,16 @@ class MainWindow(QWidget):
                     f" · 自付 {agg['cost_api']:.2f}")
         if agg.get("tokens_local"):
             cost_sub += " · 本地 ¥0"
+        unpriced_model = bool(self.model_filter) and any(r.get("unpriced") for r in self.rows)
+        if unpriced_model:
+            cost_sub += " · 未定价，不折算"
         self.kpi_cost.set_value(fmt_money(shown), "CNY", cost_sub)
         credits = agg["credit"]
         if credits:
-            self.kpi_eff.set_values(agg["tokens_wb"] / credits * 100,
-                                    agg["cost_wb"] / credits * 100)
+            money_per_100 = agg["cost_wb"] / credits * 100
+            if unpriced_model and agg["cost_wb"] <= 0:
+                money_per_100 = None
+            self.kpi_eff.set_values(agg["tokens_wb"] / credits * 100, money_per_100)
         else:
             self.kpi_eff.set_values(None, None)
         req_sub = f"峰 {fmt_int(agg['peak'])} · 闲 {fmt_int(agg['offpeak'])}"
@@ -2542,7 +3258,7 @@ class MainWindow(QWidget):
         if other_tok:
             tok_sub += f" · 另 {fmt_tokens(other_tok)} 未定价"
         if agg.get("tokens_local"):
-            tok_sub += f" · 本地 {fmt_tokens(agg['tokens_local'])}"
+            tok_sub += f" · 其中本地部署 {fmt_tokens(agg['tokens_local'])}"
         self.kpi_tokens.set_value(fmt_tokens(tokens), "", tok_sub)
         self.kpi_hit.set_value(f"{hit_rate:.2f}%", "命中率",
                                f"命中 {fmt_tokens(agg['hit'])} · 未命中 {fmt_tokens(agg['miss'])}")
@@ -2594,11 +3310,18 @@ class MainWindow(QWidget):
             meta = f"· 按小时（{day_iso[5:]}）"
         else:
             meta = f"· {CHART_UNIT_TEXT[unit]} · {unit_span_text(unit, len(keys), ngroups)}"
+        empty = "当前时间范围内暂无数据"
+        if self.model_filter:
+            meta += f" · 模型 {self.model_filter}"
+            unpriced_model = any(r.get("unpriced") for r in self.rows)
+            if not agg["requests"]:
+                empty = f"模型 {self.model_filter} 在当前时间范围内暂无数据"
+            elif unpriced_model and self.metric_key == "cost":
+                empty = f"模型 {self.model_filter} 未定价，仅统计用量与积分，不折算金额"
         self.chart_meta.setText(meta)
         color, _ = METRIC_STYLE[self.metric_key]
         self.chart._color = QColor(color)
-        self.chart.set_data(pts, tip_fmt=tip_fmt,
-                            empty="当前时间范围内暂无数据")
+        self.chart.set_data(pts, tip_fmt=tip_fmt, empty=empty)
 
     # ---------- 表格
     def sort_by(self, col: int):
@@ -2662,7 +3385,8 @@ class MainWindow(QWidget):
             if len(items) > 1:
                 model_text += f" +{len(items) - 1}"
             subs = int(s.get("sub_in_range", s.get("subagents", 0)) or 0)
-            unbilled = s["requests"] == 0 and s.get("all_requests", 0) > 0
+            unbilled = (s.get("priced_requests", s["requests"]) == 0
+                        and s.get("all_requests", 0) > 0)
             row_cost = s.get(cost_field, 0.0)
             cost_text = "未定价" if unbilled else f"{row_cost:.4f}"
             if s.get("credit_records"):
@@ -2722,9 +3446,11 @@ class MainWindow(QWidget):
         self._sync_headers()
         other_n = sum(1 for s in rows if model_info(s)[1])
         hint = f"{len(rows)} 个任务 · {self._range_label()}"
+        if self.model_filter:
+            hint = f"{len(rows)} 个任务 · {self._range_label()} · 模型 {self.model_filter}"
         if self.last_snap and self._hourly_day(self.last_snap):
             hint += " · 按小时"
-        if other_n:
+        if other_n and not self.model_filter:
             hint += f" · {other_n} 个含未定价模型"
         sub_n = sum(int(s.get("sub_in_range", 0) or 0) for s in rows)
         if sub_n:
@@ -2752,9 +3478,12 @@ class MainWindow(QWidget):
         today = date.fromisoformat(snap.today)
         keys = [(today - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
         field = COST_FIELDS[self.cost_scope]
+        source = (((getattr(snap, "model_daily_by_session", None) or {})
+                   .get(self.model_filter, {})) if self.model_filter
+                  else snap.daily_by_session)
         out = {}
         for s in self.rows:
-            buckets = snap.daily_by_session.get(s["sid"], {})
+            buckets = source.get(s["sid"], {})
             out[s["sid"]] = [(k, buckets.get(k, {}).get(field, 0.0)) for k in keys]
         return out
 
@@ -2812,6 +3541,7 @@ class MainWindow(QWidget):
         a = copy.copy(self.ctx.args)
         a.csv = path if kind == "csv" else ""
         a.json = path if kind == "json" else ""
+        a.model_filter = self.model_filter
         since = until = None
         if self.range_key != "all":
             since, until = self._effective_range(snap)
@@ -2822,6 +3552,8 @@ class MainWindow(QWidget):
             QMessageBox.critical(self, "导出失败", "\n".join(msgs))
         else:
             span = f"{since:%Y-%m-%d} → {until:%Y-%m-%d}" if since and until else "全部"
+            if self.model_filter:
+                span += f" · 模型 {self.model_filter}"
             self.toast(f"已导出（{span}）→ {path}")
         return msgs
 
@@ -2853,6 +3585,10 @@ class MainWindow(QWidget):
                     self._price_updater.setParent(None)
                     _RETIRED_UPDATERS.append(self._price_updater)
                 self._price_updater = None
+            pw = self._price_window
+            if pw is not None:
+                pw.close()
+                self._price_window = None
             for d in list(self.details.values()):
                 d.close()
             self.scanner.stop()
@@ -3094,10 +3830,18 @@ class DetailWindow(QDialog):
         if self.snap:
             self._refresh()
 
+    def _model(self) -> str:
+        """主看板当前模型视图（""=全部模型）；详情窗口跟随。"""
+        return getattr(getattr(self, "owner", None), "model_filter", "") or ""
+
     def _session_days(self) -> list[str]:
         snap = self.snap
         if not snap:
             return []
+        mf = self._model()
+        if mf:
+            return sorted(((getattr(snap, "model_daily_by_session", None) or {})
+                           .get(mf, {})).get(self.sid, {}))
         return sorted(set(snap.daily_by_session.get(self.sid, {}))
                       | set(snap.all_daily_by_session.get(self.sid, {})))
 
@@ -3189,6 +3933,36 @@ class DetailWindow(QDialog):
         """打开时若当前范围内没有这个任务的数据，自动退到有数据的范围。"""
         sid = self.sid
         today = date.fromisoformat(snap.today)
+        mf = self._model()
+        if mf:
+            mdays = ((getattr(snap, "model_daily_by_session", None) or {})
+                     .get(mf, {})).get(sid, {})
+            mhours = ((getattr(snap, "model_hourly_by_session_day", None) or {})
+                      .get(mf, {})).get(sid, {})
+            if self.range_key == "all":
+                has = bool(mdays)
+            elif self.range_key == "today":
+                has = bool(mhours.get(snap.today) or mdays.get(snap.today))
+            else:
+                if self.range_key == "custom" and self.custom_start and self.custom_end:
+                    keys = day_span(self.custom_start, self.custom_end)
+                elif self.range_key == "7d":
+                    keys = day_span(today - timedelta(days=6), today)
+                elif self.range_key == "30d":
+                    keys = day_span(today - timedelta(days=29), today)
+                else:
+                    keys = []
+                has = any(k in mdays for k in keys)
+            if has:
+                return
+            days = sorted(mdays)
+            if not days:
+                return
+            recent = [d for d in days if (today - date.fromisoformat(d)).days < 30]
+            key = "30d" if recent else "all"
+            self.range_key = key
+            self.range_seg.set_value(key)
+            return
         if self.range_key == "all":
             has = bool(self._session_days())
         elif self.range_key == "today":
@@ -3226,7 +4000,12 @@ class DetailWindow(QDialog):
     def _source(self):
         snap = self.snap
         day = self._hourly_day()
+        mf = self._model()
         if day:
+            if mf:
+                days_map = ((getattr(snap, "model_hourly_by_session_day", None) or {})
+                            .get(mf, {})).get(self.sid, {})
+                return days_map.get(day, {}), list(range(24)), True, day
             _, by_sid, _ = hourly_view(snap, day)
             return by_sid.get(self.sid, {}), list(range(24)), True, day
         today = date.fromisoformat(snap.today)
@@ -3241,6 +4020,9 @@ class DetailWindow(QDialog):
                 days = self._session_days()
                 start = date.fromisoformat(days[0]) if days else today
             keys = day_span(start, today)
+        if mf:
+            return (((getattr(snap, "model_daily_by_session", None) or {})
+                     .get(mf, {})).get(self.sid, {}), keys, False, "")
         return snap.daily_by_session.get(self.sid, {}), keys, False, ""
 
     def _refresh(self):
@@ -3248,17 +4030,33 @@ class DetailWindow(QDialog):
             return
         self._sync_range_controls()
         buckets, keys, hourly, day_iso = self._source()
-        agg = sum_buckets(buckets, keys)
-        if hourly:
-            _, _, all_by_sid = hourly_view(self.snap, day_iso)
-            all_sid_map = all_by_sid.get(self.sid, {})
+        mf = self._model()
+        unpriced_model = False
+        if mf:
+            raw_buckets = buckets
+            buckets = view_buckets(raw_buckets)
+            magg = sum_model_buckets(raw_buckets, keys)
+            all_req = magg["all_requests"]
+            unpriced_model = all_req > magg["requests"]
+            agg = sum_buckets(buckets, keys)
+            all_sid_map = buckets
+            counts = {mf: all_req} if all_req else {}
+            toks = {mf: magg["all_tokens"]} if all_req else {}
+            unpriced = {mf} if unpriced_model else set()
+            other_req = 0
+            other_tok = 0
         else:
-            all_sid_map = self.snap.all_daily_by_session.get(self.sid, {})
-        counts, toks = sum_all_models(all_sid_map, keys)
-        row_info = next((x for x in self.snap.rows if x["sid"] == self.sid), None)
-        unpriced = set((row_info or {}).get("unpriced") or {})
-        other_req = sum(n for m, n in counts.items() if m in unpriced)
-        other_tok = sum(toks.get(m, 0) for m in unpriced)
+            agg = sum_buckets(buckets, keys)
+            if hourly:
+                _, _, all_by_sid = hourly_view(self.snap, day_iso)
+                all_sid_map = all_by_sid.get(self.sid, {})
+            else:
+                all_sid_map = self.snap.all_daily_by_session.get(self.sid, {})
+            counts, toks = sum_all_models(all_sid_map, keys)
+            row_info = next((x for x in self.snap.rows if x["sid"] == self.sid), None)
+            unpriced = set((row_info or {}).get("unpriced") or {})
+            other_req = sum(n for m, n in counts.items() if m in unpriced)
+            other_tok = sum(toks.get(m, 0) for m in unpriced)
         scope = getattr(self.owner, "cost_scope", "all")
         field = COST_FIELDS[scope]
         shown_cost = agg[field]
@@ -3301,7 +4099,10 @@ class DetailWindow(QDialog):
         self.range_meta.setText(meta)
         empty = "该时间范围内没有这个任务的用量"
         short_empty = empty
-        if not agg["requests"] and counts:
+        if mf and unpriced_model:
+            empty = "该模型未定价，仅统计用量与积分，不折算金额"
+            short_empty = "未定价模型仅统计用量"
+        elif not agg["requests"] and counts:
             names = "、".join(short_model(m) for m, _ in
                              sorted(counts.items(), key=lambda kv: -kv[1])[:3])
             empty = f"该范围只有未定价模型（{names}），图表按计费口径为空"
@@ -3316,7 +4117,14 @@ class DetailWindow(QDialog):
 
         self._render_chips(counts, toks, unpriced)
 
-        if self.range_key == "all":
+        if mf:
+            if self.range_key == "all":
+                dates = sorted(((getattr(self.snap, "model_daily_by_session", None) or {})
+                                .get(mf, {})).get(self.sid, {}))
+            else:
+                dates = [day_iso] if hourly else keys
+            shown = sub_model_stats_in_range(self.snap, mf, self.sid, dates)
+        elif self.range_key == "all":
             shown = list(self.snap.subagents.get(self.sid, []))
         else:
             dates = [day_iso] if hourly else keys
@@ -3402,7 +4210,8 @@ class DetailWindow(QDialog):
         rows = sorted(subs, key=lambda a: -a["total"])
         self.tbl.setRowCount(len(rows))
         for i, a in enumerate(rows):
-            models = ", ".join(short_model(m) for m, _ in a["models"].most_common(2)) or "—"
+            models = ", ".join(short_model(m) for m, _ in
+                               (a.get("all_models") or a["models"]).most_common(2)) or "—"
             credit = (f"{a['credit']:,.1f}" + ("*" if a.get("no_credit_records") else "")
                       if a.get("credit_records") else "—")
             vals = [a["title"], models, fmt_int(a["requests"]),
@@ -3500,8 +4309,587 @@ class DetailWindow(QDialog):
         super().closeEvent(event)
 
 
+# ---------------------------------------------------------------- 价格变化窗口
+class PriceChangeWindow(QDialog):
+    """价格变化：按日展示 100 积分折算金额（元/日，仅平台口径），支持自定义日期范围与多模型对比。
+
+    口径：100 积分折算金额 = 当日平台折算金额 cost_wb ÷ 当日积分 × 100；
+    当日无积分记录则留空（不补零、不连点）；自付 API 与本地部署不计入。
+    """
+
+    closed = Signal()
+
+    MAX_COMPARE = 6
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Window | Qt.FramelessWindowHint)
+        self.owner = parent
+        self.snap = None
+        self.range_key = "30d"
+        self.custom_start: date | None = None
+        self.custom_end: date | None = None
+        self.selected_models: list[str] = []   # 空 = 全部模型汇总口径
+        self._eligible: list[str] = []
+        self._overview: dict[str, dict] = {}
+        self._chips: dict[str, QPushButton] = {}
+        self._chip_sig: tuple | None = None
+        self._range_popup = None
+        self._drag = None
+        self._init_range = False
+        self.setObjectName("root")
+        self.setWindowTitle("价格变化 · 100 积分折算金额")
+        scr = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1240, scr.width() - 60), min(930, scr.height() - 50))
+        self.setMinimumSize(1040, 760)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_header())
+
+        body = QWidget()
+        body.setObjectName("root")
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(18, 12, 18, 10)
+        lay.setSpacing(10)
+
+        ctl = QHBoxLayout()
+        ctl.setSpacing(8)
+        lab = QLabel("时间维度")
+        lab.setObjectName("hint")
+        ctl.addWidget(lab)
+        self.range_seg = Segmented(RANGES, self.range_key)
+        self.range_seg.changed.connect(self._on_range)
+        ctl.addWidget(self.range_seg)
+        self.range_btn = DateRangeButton()
+        self.range_btn.clicked.connect(lambda *_: self.open_range_popup())
+        ctl.addWidget(self.range_btn)
+        self.range_meta = QLabel("")
+        self.range_meta.setObjectName("hint")
+        ctl.addWidget(self.range_meta)
+        ctl.addStretch(1)
+        self.live_note = QLabel("随主看板实时刷新 · 只读本地数据")
+        self.live_note.setObjectName("hint")
+        ctl.addWidget(self.live_note)
+        lay.addLayout(ctl)
+
+        lay.addLayout(self._build_chip_row())
+        lay.addLayout(self._build_kpis())
+        lay.addWidget(self._build_hero(), 6)
+        lay.addLayout(self._build_bottom(), 3)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        hint = QLabel("口径：100 积分折算金额 = 当日平台折算金额 ÷ 当日积分 × 100（"
+                      "仅平台调用；自付 API / 本地部署不计入；当日无积分记录留空，不补零不连线）")
+        hint.setObjectName("hint")
+        foot.addWidget(hint)
+        foot.addStretch(1)
+        lay.addLayout(foot)
+        outer.addWidget(body, 1)
+
+        grip = QSizeGrip(self)
+        grip.setFixedSize(16, 16)
+        grip.setStyleSheet("background: transparent;")
+        self._grip = grip
+        self._sync_range_controls()
+
+    # ---------- 头
+    def _build_header(self):
+        bar = QFrame()
+        bar.setObjectName("titlebar")
+        bar.setFixedHeight(54)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(18, 0, 12, 0)
+        lay.setSpacing(10)
+        title = QLabel("价格变化 · 100 积分折算金额（元/日）")
+        title.setObjectName("appname")
+        lay.addWidget(title)
+        sub = QLabel("按日 · 平台口径")
+        sub.setObjectName("hint")
+        lay.addWidget(sub, 0, Qt.AlignVCenter)
+        lay.addStretch(1)
+        close = QPushButton("✕")
+        close.setObjectName("winbtn")
+        close.setCursor(Qt.PointingHandCursor)
+        close.clicked.connect(lambda *_: self.close())
+        lay.addWidget(close)
+        bar.mousePressEvent = self._press
+        bar.mouseMoveEvent = self._move
+        bar.mouseReleaseEvent = self._release
+        return bar
+
+    def _press(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def _move(self, e):
+        if self._drag is not None and e.buttons() & Qt.LeftButton:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def _release(self, e):
+        self._drag = None
+
+    # ---------- 构建
+    def _build_chip_row(self):
+        box = QVBoxLayout()
+        box.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        lab = QLabel("对比模型")
+        lab.setObjectName("hint")
+        head.addWidget(lab)
+        self.chip_note = QLabel("")
+        self.chip_note.setObjectName("hint")
+        head.addWidget(self.chip_note)
+        head.addStretch(1)
+        box.addLayout(head)
+        self.chip_host = FlowHost()
+        self.chip_flow = self.chip_host.flow
+        box.addWidget(self.chip_host)
+        return box
+
+    def _build_kpis(self):
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.k_avg = KpiCard("区间平均 · 100 积分折算金额", ORANGE, compact=True)
+        self.k_high = KpiCard("最高单日", GREEN, compact=True)
+        self.k_low = KpiCard("最低单日", BLUE, compact=True)
+        self.k_sum = KpiCard("区间平台折算金额", VIOLET, compact=True)
+        for c in (self.k_avg, self.k_high, self.k_low, self.k_sum):
+            row.addWidget(c, 1)
+        return row
+
+    def _build_hero(self):
+        card = QFrame()
+        card.setObjectName("heroCard")
+        card.setMinimumHeight(280)
+        card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(20, 14, 20, 12)
+        lay.setSpacing(5)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        title = QLabel("总览 · 100 积分折算金额")
+        title.setObjectName("heroTitle")
+        head.addWidget(title)
+        self.hero_value = QLabel("—")
+        self.hero_value.setObjectName("heroValue")
+        head.addWidget(self.hero_value)
+        self.hero_unit = QLabel("元/日（区间平均）")
+        self.hero_unit.setObjectName("heroSub")
+        head.addWidget(self.hero_unit, 0, Qt.AlignBottom)
+        self.hero_meta = QLabel("")
+        self.hero_meta.setObjectName("cardMeta")
+        head.addWidget(self.hero_meta, 0, Qt.AlignBottom)
+        head.addStretch(1)
+        lay.addLayout(head)
+
+        sub = QLabel("横轴：日期 · 纵轴：100 积分折算金额（元/日）= 当日平台折算金额 ÷ 当日积分 × 100")
+        sub.setObjectName("heroSub")
+        lay.addWidget(sub)
+
+        self.legend_host = QWidget()
+        self.legend_layout = QHBoxLayout(self.legend_host)
+        self.legend_layout.setContentsMargins(0, 2, 0, 2)
+        self.legend_layout.setSpacing(14)
+        lay.addWidget(self.legend_host)
+
+        self.main_chart = MultiLineChart()
+        self.main_chart.setMinimumHeight(200)
+        lay.addWidget(self.main_chart, 1)
+        return card
+
+    def _mini_card(self, title: str, color: str, style: str, kind: str):
+        card = QFrame()
+        card.setObjectName("card")
+        card.setMinimumHeight(150)
+        card.setMaximumHeight(250)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 10, 14, 8)
+        lay.setSpacing(3)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        lab = QLabel(title)
+        lab.setObjectName("cardTitle")
+        head.addWidget(lab)
+        val = QLabel("—")
+        val.setStyleSheet(
+            f"color:{TEXT}; font-family:'{NUM}'; font-size:14px; font-weight:700;")
+        head.addWidget(val)
+        head.addStretch(1)
+        meta = QLabel("")
+        meta.setObjectName("cardMeta")
+        head.addWidget(meta)
+        lay.addLayout(head)
+        if kind == "rank":
+            widget = RankBars()
+        else:
+            widget = TimeSeriesChart(color, style)
+            widget.setMinimumHeight(88)
+        lay.addWidget(widget, 1)
+        return card, val, meta, widget
+
+    def _build_bottom(self):
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        c1, self.credit_val, self.credit_meta, self.credit_chart = self._mini_card(
+            "每日积分消耗", VIOLET, "bar", "chart")
+        c2, self.cost_val, self.cost_meta, self.cost_chart = self._mini_card(
+            "每日平台折算金额", ORANGE, "bar", "chart")
+        c3, self.rank_val, self.rank_meta, self.rank = self._mini_card(
+            "模型对比 · 区间平均 100 积分折算金额", TEXT_2, "bar", "rank")
+        for c in (c1, c2, c3):
+            row.addWidget(c, 1)
+        return row
+
+    # ---------- 数据
+    def set_snapshot(self, snap):
+        self.snap = snap
+        self._sync_chips()
+        if not self._init_range:
+            self._init_range = True
+            self._ensure_default_range(snap)
+        self._refresh()
+
+    def _ensure_default_range(self, snap):
+        """近 30 天没有可折算数据时退回「全部」，避免首次打开看到空图。"""
+        keys = self._keys(snap)
+        has = any((snap.daily_total.get(k) or {}).get("cost_wb")
+                  and (snap.daily_total.get(k) or {}).get("credit") for k in keys)
+        if not has and snap.daily_total:
+            self.range_key = "all"
+            self.range_seg.set_value("all")
+
+    def _keys(self, snap) -> list[str]:
+        today = date.fromisoformat(snap.today)
+        if self.range_key == "custom" and self.custom_start and self.custom_end:
+            return day_span(self.custom_start, self.custom_end)
+        if self.range_key == "today":
+            return [today.isoformat()]
+        if self.range_key == "7d":
+            return day_span(today - timedelta(days=6), today)
+        if self.range_key == "30d":
+            return day_span(today - timedelta(days=29), today)
+        days = sorted(snap.daily_total)
+        if not days:
+            return []
+        return day_span(date.fromisoformat(days[0]), today)
+
+    def _bucket(self, snap, key: str, day: str):
+        if key:
+            return ((getattr(snap, "model_daily_total", None) or {})
+                    .get(key) or {}).get(day)
+        return snap.daily_total.get(day)
+
+    def _sync_chips(self):
+        snap = self.snap
+        items = model_overview(snap) if snap is not None else []
+        self._overview = {it["model"]: it for it in items}
+        # 估算模式（未定价按 Flash 估算）产生的条目不是真实官方价，不参与价格对比
+        eligible = [it["model"] for it in items
+                    if it["cost_wb"] > 0 and it["credit"] > 0 and it.get("estimated", 0) == 0]
+        eligible.sort(key=lambda m: (-self._overview[m]["credit"], m))
+        self._eligible = eligible
+        self.selected_models = [m for m in self.selected_models if m in eligible][:self.MAX_COMPARE]
+        excluded = [it["model"] for it in items
+                    if it["model"] not in eligible and it["all_requests"] > 0]
+        if excluded:
+            names = "、".join(short_model(m) for m in excluded[:4])
+            if len(excluded) > 4:
+                names += f" 等 {len(excluded)} 个"
+            self.chip_note.setText(
+                "对比需同时有平台积分与平台折算金额（且非 Flash 估算）；"
+                f"{names} 不满足条件，不参与对比")
+        else:
+            self.chip_note.setText(
+                "默认全部模型汇总；可点选一个或多个模型对比（最多 6 个）")
+        sig = tuple(eligible)
+        if sig == self._chip_sig:
+            self._sync_chip_checks()
+            return
+        self._chip_sig = sig
+        while self.chip_flow.count():
+            item = self.chip_flow.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._chips = {}
+        specs = [("", "全部模型")] + [(m, short_model(m)) for m in eligible]
+        for key, label in specs:
+            btn = QPushButton(label)
+            btn.setObjectName("modelChip")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            if key:
+                ov = self._overview[key]
+                btn.setToolTip(
+                    f"{key}\n累计平台折算 ¥{ov['cost_wb']:,.2f} · 积分 {ov['credit']:,.1f} · "
+                    f"{ov['all_requests']:,} 次请求")
+            else:
+                btn.setToolTip("不选单个模型：按全部模型汇总（平台口径）计算")
+            btn.clicked.connect(lambda _=False, k=key: self._toggle_model(k))
+            self._chips[key] = btn
+            self.chip_flow.addWidget(btn)
+        self._sync_chip_checks()
+
+    def _sync_chip_checks(self):
+        for key, btn in self._chips.items():
+            want = (not self.selected_models) if key == "" else (key in self.selected_models)
+            btn.setChecked(want)
+
+    def _toggle_model(self, key: str):
+        if key == "":
+            self.selected_models = []
+        elif key in self.selected_models:
+            self.selected_models.remove(key)
+        elif len(self.selected_models) >= self.MAX_COMPARE:
+            self.chip_note.setText(f"最多同时对比 {self.MAX_COMPARE} 个模型（请先取消一个已选模型）")
+            self._sync_chip_checks()
+            return
+        else:
+            self.selected_models.append(key)
+        self._sync_chip_checks()
+        self._refresh()
+
+    def _series_defs(self) -> list[dict]:
+        if not self.selected_models:
+            return [{"key": "", "name": "全部模型", "color": ORANGE}]
+        ordered = [m for m in self._eligible if m in self.selected_models]
+        return [{"key": m, "name": short_model(m),
+                 "color": MODEL_PALETTE[i % len(MODEL_PALETTE)]}
+                for i, m in enumerate(ordered)]
+
+    def _set_legend(self, defs: list[dict], totals: dict):
+        while self.legend_layout.count():
+            item = self.legend_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        for d in defs:
+            v = totals.get(d["key"])
+            val = "—" if v is None else f"¥{v:,.2f}"
+            lab = QLabel(f"● {d['name']}  {val}")
+            lab.setStyleSheet(f"color:{d['color']}; font-size:11px; font-weight:600;")
+            lab.setToolTip(f"{d['name']} · 区间平均 100 积分折算金额 {val}（元/日）")
+            self.legend_layout.addWidget(lab)
+        self.legend_layout.addStretch(1)
+
+    def _refresh(self):
+        snap = self.snap
+        if snap is None:
+            return
+        self._sync_range_controls()
+        keys = self._keys(snap)
+        multi_year = len({k[:4] for k in keys}) > 1
+        labels = [f"{k[2:4]}/{k[5:7]}/{k[8:10]}" if multi_year else f"{k[5:7]}/{k[8:10]}"
+                  for k in keys]
+        tips = [f"{k} · 100 积分折算金额（元/日）" for k in keys]
+        defs = self._series_defs()
+
+        series = []
+        totals: dict[str, float | None] = {}
+        for d in defs:
+            vals = []
+            cw = cr = 0.0
+            for day in keys:
+                b = self._bucket(snap, d["key"], day)
+                if b:
+                    cw += float(b.get("cost_wb") or 0.0)
+                    cr += float(b.get("credit") or 0.0)
+                vals.append(core.credit_value_per_100(b) if b else None)
+            series.append({"name": d["name"], "color": d["color"], "values": vals})
+            totals[d["key"]] = (cw / cr * 100.0) if (cr > 0 and cw > 0) else None
+
+        # 所选模型的合并日序列：区间平均 / 最高单日 / 最低单日 / 每日积分与金额图
+        comb_vals: list[float | None] = []
+        credit_pts, cost_pts = [], []
+        tot_cw = tot_cr = 0.0
+        req_sum = 0
+        for day, lab in zip(keys, labels):
+            cw = cr = 0.0
+            for d in defs:
+                b = self._bucket(snap, d["key"], day)
+                if not b:
+                    continue
+                cw += float(b.get("cost_wb") or 0.0)
+                cr += float(b.get("credit") or 0.0)
+                req_sum += int(b.get("requests") or 0)
+            tot_cw += cw
+            tot_cr += cr
+            comb_vals.append((cw / cr * 100.0) if (cr > 0 and cw > 0) else None)
+            credit_pts.append({"label": lab, "tip": day, "value": cr})
+            cost_pts.append({"label": lab, "tip": day, "value": cw})
+        avg = (tot_cw / tot_cr * 100.0) if (tot_cr > 0 and tot_cw > 0) else None
+        valid = [(v, keys[i]) for i, v in enumerate(comb_vals) if v is not None]
+
+        # 整体可能「有金额也有积分」，但没有任何一天同时具备两者（如 A 日只有金额、B 日只有积分），
+        # 此时没有可展示的单日折算值，KPI 与主图都按无数据处理，不能取 max/min 空序列。
+        if avg is None or not valid:
+            avg = None
+            self.k_avg.set_value("—", "元/日", "所选区间没有可折算的「平台金额 + 积分」同日数据")
+            self.hero_value.setText("—")
+            self.k_high.set_value("—", "元/日", "无可折算日期")
+            self.k_low.set_value("—", "元/日", "无可折算日期")
+        else:
+            self.k_avg.set_value(f"¥{avg:,.2f}", "元/日",
+                                 "100 积分 = 平台折算金额 ÷ 积分 × 100")
+            hi_v, hi_d = max(valid)
+            lo_v, lo_d = min(valid)
+            self.hero_value.setText(f"¥{avg:,.2f}")
+            self.k_high.set_value(f"¥{hi_v:,.2f}", "元/日", f"{hi_d} · 最高单日")
+            self.k_low.set_value(f"¥{lo_v:,.2f}", "元/日", f"{lo_d} · 最低单日")
+        self.k_sum.set_value(fmt_money(tot_cw), "CNY",
+                             f"积分 {tot_cr:,.1f} · 请求 {req_sum:,} 次")
+
+        if keys:
+            span = compact_span(date.fromisoformat(keys[0]), date.fromisoformat(keys[-1]))
+            scope_txt = ("全部模型" if not self.selected_models
+                         else f"{len(series)} 个模型对比")
+            self.hero_meta.setText(f"· {span}（{len(keys)} 天）· {scope_txt}")
+        else:
+            self.hero_meta.setText("· 暂无数据区间")
+
+        self._set_legend(defs, totals)
+        empty = ("当前时间范围暂无数据" if not keys else
+                 "所选模型在该区间没有平台积分与折算金额数据")
+        self.main_chart.set_data(labels, tips, series, empty=empty, unit="¥")
+
+        self.credit_chart.set_data(credit_pts, tip_fmt=lambda v: f"{v:,.1f} 积分",
+                                   empty="所选区间暂无平台积分记录")
+        self.cost_chart.set_data(cost_pts, tip_fmt=lambda v: f"¥{v:,.2f}",
+                                 empty="所选区间暂无平台折算金额")
+        self.credit_val.setText(f"{tot_cr:,.1f}")
+        self.cost_val.setText(fmt_money(tot_cw))
+        self.credit_meta.setText("积分/日")
+        self.cost_meta.setText("元/日")
+
+        rows = []
+        def_colors = {d["key"]: d["color"] for d in defs if d["key"]}
+        for idx, m in enumerate(self._eligible):
+            agg = sum_model_buckets(
+                (getattr(snap, "model_daily_total", None) or {}).get(m, {}), keys)
+            v = ((agg["cost_wb"] / agg["credit"] * 100.0)
+                 if (agg["credit"] > 0 and agg["cost_wb"] > 0) else None)
+            if v is None:
+                continue
+            if self.selected_models:
+                color = def_colors.get(m, DIM_BAR)
+                selected = m in def_colors
+            else:
+                color = MODEL_PALETTE[idx % len(MODEL_PALETTE)]
+                selected = True
+            rows.append({"name": short_model(m), "value": v,
+                         "text": f"¥{v:.2f}", "color": color, "selected": selected})
+        rows.sort(key=lambda r: -r["value"])
+        self.rank.set_rows(rows, empty="所选区间暂无可对比模型")
+        self.rank_val.setText("")
+        self.rank_meta.setText(f"{len(rows)} 个模型 · 区间加权")
+
+    # ---------- 区间
+    def _on_range(self, key: str):
+        self.range_key = key
+        self.range_seg.set_value(key)
+        self._sync_range_controls()
+        if self.snap:
+            self._refresh()
+
+    def _effective_range(self) -> tuple[date, date]:
+        today = date.fromisoformat(self.snap.today) if self.snap else datetime.now(core.CN_TZ).date()
+        if self.range_key == "custom" and self.custom_start and self.custom_end:
+            return self.custom_start, self.custom_end
+        if self.range_key not in {k for k, _ in RANGES}:
+            return today, today
+        days = sorted(self.snap.daily_total) if self.snap else []
+        earliest = date.fromisoformat(days[0]) if days else None
+        return preset_bounds(today, self.range_key, earliest)
+
+    def _sync_range_controls(self):
+        today = date.fromisoformat(self.snap.today) if self.snap else datetime.now(core.CN_TZ).date()
+        if self.range_key == "custom" and self.custom_start and self.custom_end:
+            s, e = self.custom_start, self.custom_end
+            self.range_btn.set_state(f"{s:%Y-%m-%d} → {e:%Y-%m-%d}", True)
+        else:
+            s, e = self._effective_range() if self.snap else (today, today)
+            self.range_btn.set_state("日期范围", False)
+        days = (e - s).days + 1
+        self.range_meta.setText(f"{compact_span(s, e)} · {days} 天 · 按日")
+        self.range_btn.setToolTip(
+            f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天）\n"
+            "点击打开日历选择日期范围（含首尾，北京时间自然日）")
+
+    def open_range_popup(self):
+        if not self.snap:
+            return
+        old = self._range_popup
+        if old is not None:
+            try:
+                old.close()
+            except RuntimeError:
+                self._range_popup = None
+        start, end = self._effective_range()
+        popup = DateRangePopup(self, today=date.fromisoformat(self.snap.today),
+                               start=start, end=end, min_date=MIN_RANGE_DATE)
+        popup.applied.connect(self.apply_custom_range)
+        popup.closed.connect(lambda p=popup: self._forget_range_popup(p))
+        popup.adjustSize()
+        btn = self.range_btn
+        anchor = btn.mapToGlobal(QPoint(0, btn.height() + 6))
+        scr = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        avail = scr.availableGeometry()
+        pw, ph = popup.width(), popup.height()
+        x = min(max(anchor.x(), avail.left() + 8), max(avail.left() + 8, avail.right() - pw - 8))
+        y = anchor.y()
+        if y + ph > avail.bottom() - 8:
+            y = btn.mapToGlobal(QPoint(0, 0)).y() - ph - 6
+        y = max(avail.top() + 8, y)
+        popup.move(x, y)
+        self._range_popup = popup
+        popup.show()
+        popup.activateWindow()
+        popup.setFocus()
+
+    def _forget_range_popup(self, popup):
+        if self._range_popup is popup:
+            self._range_popup = None
+        popup.deleteLater()
+
+    def apply_custom_range(self, start: date, end: date):
+        today = date.fromisoformat(self.snap.today) if self.snap \
+            else datetime.now(core.CN_TZ).date()
+        start, end = clamp_range(start, end, today)
+        self.custom_start, self.custom_end = start, end
+        self.range_key = "custom"
+        self.range_seg.clear()
+        self._sync_range_controls()
+        if self.snap:
+            self._refresh()
+
+    def reject(self):
+        """Esc / 关闭按钮统一走 close()，保证 closed 信号与父窗口引用清理。"""
+        self.close()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._grip.move(self.width() - 16, self.height() - 16)
+        self._grip.raise_()
+
+    def closeEvent(self, event):
+        try:
+            if self._range_popup is not None:
+                self._range_popup.close()
+                self._range_popup = None
+        except RuntimeError:
+            self._range_popup = None
+        self.closed.emit()
+        super().closeEvent(event)
+
+
 # ---------------------------------------------------------------- 入口
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--root", default=str(Path.home() / ".workbuddy"))
     ap.add_argument("--title", default="")
@@ -3515,7 +4903,12 @@ def main() -> int:
     ap.add_argument("--metric", default="cost", choices=[k for k, _ in METRICS])
     ap.add_argument("--shot", default="", help="调试：延时截图主窗口后退出")
     ap.add_argument("--shot-detail", default="", help="调试：截图详情窗口后退出")
-    opts, _ = ap.parse_known_args()
+    ap.add_argument("--shot-price", default="", help="调试：截图价格变化窗口后退出")
+    return ap
+
+
+def main() -> int:
+    opts, _ = build_parser().parse_known_args()
 
     if bool(opts.since) != bool(opts.until):
         print("--since 与 --until 需同时提供")
@@ -3569,6 +4962,17 @@ def main() -> int:
                 dlg.grab().save(opts.shot_detail)
             app.quit()
         QTimer.singleShot(4200, shot_detail)
+    if opts.shot_price:
+        def open_price():
+            win.open_price_window()
+
+            def grab_price():
+                pw = win._price_window
+                if pw is not None:
+                    pw.grab().save(opts.shot_price)
+                app.quit()
+            QTimer.singleShot(600, grab_price)
+        QTimer.singleShot(3600, open_price)
     return app.exec()
 
 

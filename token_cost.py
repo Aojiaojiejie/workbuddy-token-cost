@@ -48,7 +48,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "5.6.0"
+VERSION = "5.7.0"
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
 # 腾讯混元页面解压后约 4.8 MB；上限挡住异常超大响应，同时容纳该页
@@ -816,6 +816,13 @@ class Snapshot:
     all_daily_by_session: dict = field(default_factory=dict)
     all_hourly_by_session: dict = field(default_factory=dict)
     all_hourly_by_session_day: dict = field(default_factory=dict)
+    # 单模型留档（键为规范模型名）：模型视图与「价格变化」直接读取，无需重扫
+    model_daily_total: dict = field(default_factory=dict)
+    model_daily_by_session: dict = field(default_factory=dict)
+    model_hourly_by_day: dict = field(default_factory=dict)
+    model_hourly_by_session_day: dict = field(default_factory=dict)
+    # 单模型下的子 agent 按日留档：模型 -> sid -> 子 agent 文件 stem -> 日期 -> new_sub_day 桶
+    sub_model_daily: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -842,6 +849,37 @@ def new_daily() -> dict:
             "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
             "peak": 0, "offpeak": 0,
             "credit": 0.0, "credit_recs": 0, "no_credit": 0}
+
+
+def new_model_bucket() -> dict:
+    """单模型日/小时桶。
+
+    计费字段（requests/prompt/.../cost_*/peak/offpeak）只含已定价（或估算）记录，
+    与 daily_total 口径一致、可逐字段求和还原；all_* 字段含该模型全部记录（含未定价），
+    供模型视图展示真实用量（未定价模型只统计不折算）。
+    """
+    bucket = new_daily()
+    bucket.update({"all_requests": 0, "all_tokens": 0, "estimated": 0,
+                   "all_prompt": 0, "all_hit": 0, "all_miss": 0,
+                   "all_output": 0, "all_peak": 0, "all_offpeak": 0})
+    return bucket
+
+
+def credit_value_per_100(bucket: dict) -> float | None:
+    """每 100 积分的平台折算金额（元）：cost_wb / credit * 100。
+
+    无积分（如自付端点）或无平台折算金额（未定价模型 cost_wb 为 0）或非有限值时返回 None，
+    不把「没有价格」当成 0 元。
+    """
+    try:
+        credit = float(bucket.get("credit") or 0.0)
+        cost_wb = float(bucket.get("cost_wb") or 0.0)
+        if (not (math.isfinite(credit) and math.isfinite(cost_wb))
+                or credit <= 0 or cost_wb <= 0):
+            return None
+        return cost_wb / credit * 100.0
+    except (TypeError, ValueError):
+        return None
 
 
 def new_sub_day() -> dict:
@@ -965,11 +1003,17 @@ def collect(ctx: Context) -> Snapshot:
     all_daily: dict[str, dict] = {}
     all_hourly_by_session_day: dict[str, dict[str, dict[int, dict]]] = {}
     sub_daily: dict[str, dict] = {}
+    model_daily: dict[str, dict[str, dict]] = {}
+    model_daily_by_session: dict[str, dict[str, dict[str, dict]]] = {}
+    model_hourly_by_day: dict[str, dict[str, dict[int, dict]]] = {}
+    model_hourly_by_session_day: dict[str, dict[str, dict[str, dict[int, dict]]]] = {}
+    sub_model_daily: dict[str, dict[str, dict[str, dict]]] = {}
     today = datetime.now(CN_TZ).date().isoformat()
     scanned: set[str] = set()
     # 一次 collect 内绑定同一份价表/端点，避免扫描中途 GUI 换价表造成半旧半新
     book = ctx.price_book
     endpoints = ctx.endpoints
+    model_filter = canonical_model(str(getattr(args, "model_filter", "") or ""))
 
     def hour_slot(day_map: dict, key: str, hour: int, factory) -> dict:
         slots = day_map.get(key)
@@ -980,8 +1024,48 @@ def collect(ctx: Context) -> Snapshot:
             bucket = slots[hour] = factory()
         return bucket
 
+    def sub_add_all(sd: dict, model_raw: str, tokens: int, tok_key: str,
+                    credit) -> None:
+        sd["all_requests"] += 1
+        sd["all_tokens"] += tokens
+        sd["all_models"][model_raw] = sd["all_models"].get(model_raw, 0) + 1
+        sd["model_tokens"][model_raw] = sd["model_tokens"].get(model_raw, 0) + tokens
+        sd[tok_key] += tokens
+        if credit is None:
+            sd["no_credit"] += 1
+        else:
+            sd["credit"] += credit
+            sd["credit_recs"] += 1
+
+    def sub_add_priced(sd: dict, model_raw: str, tokens: int, cost: float,
+                       cost_wb: float, cost_api: float, peak: bool) -> None:
+        sd["requests"] += 1
+        sd["models"][model_raw] = sd["models"].get(model_raw, 0) + 1
+        sd["total"] += tokens
+        sd["cost"] += cost
+        sd["cost_wb"] += cost_wb
+        sd["cost_api"] += cost_api
+        sd["peak" if peak else "offpeak"] += 1
+
+    def model_add_all(bucket: dict, p_tok: int, hit: int, miss: int,
+                      out_tok: int, tokens: int, tok_key: str, credit,
+                      peak: bool) -> None:
+        bucket[tok_key] += tokens
+        bucket["all_requests"] += 1
+        bucket["all_tokens"] += tokens
+        bucket["all_prompt"] += p_tok
+        bucket["all_hit"] += hit
+        bucket["all_miss"] += miss
+        bucket["all_output"] += out_tok
+        bucket["all_peak" if peak else "all_offpeak"] += 1
+        if credit is None:
+            bucket["no_credit"] += 1
+        else:
+            bucket["credit"] += credit
+            bucket["credit_recs"] += 1
+
     def apply(records, targets, sid: str, seen: set,
-              sub_days: dict | None = None) -> None:
+              sub_days: dict | None = None, m_sub: dict | None = None) -> None:
         nonlocal usage_records
         fallback = book.get("deepseek-flash") or BUILTIN_PRICE_BOOK["deepseek-flash"]
         for (model_raw, p_tok, hit, miss, out_tok, ts, mid, credit,
@@ -1003,14 +1087,25 @@ def collect(ctx: Context) -> Snapshot:
                     continue
                 if ctx.until and d0 > ctx.until:
                     continue
+            # 模型视图导出：在占用 messageId 之前筛掉其他模型，避免挤掉同 id 记录
+            mode, canonical = classify_model(model_raw, rmid, endpoints)
+            if model_filter and canonical != model_filter:
+                continue
             # 区间内的记录才占用 messageId，避免区间外记录挤掉区间内同 id 的用量
             if mid:
                 seen.add(mid)
             usage_records += 1
-            mode, canonical = classify_model(model_raw, rmid, endpoints)
             tokens = p_tok + out_tok
             tok_key = {"platform": "tokens_wb", "self_api": "tokens_api",
                        "local": "tokens_local"}[mode]
+            # 峰谷只取决于时间戳与模式（与定价无关），提前算好供全部记录统计
+            if args.peak == "all":
+                peak = True
+            elif args.peak == "off":
+                peak = False
+            else:
+                peak = is_peak(ts, ctx.holidays)
+            mb = msb = mbh = msh = None
             if day:
                 slot = all_daily.setdefault(sid, {}).setdefault(
                     day, {"requests": 0, "tokens": 0, "models": {},
@@ -1055,19 +1150,31 @@ def collect(ctx: Context) -> Snapshot:
                     else:
                         hb["credit"] += credit
                         hb["credit_recs"] += 1
+                # 单模型留档：日 / 会话×日 / 小时 / 会话×小时（含全部记录，含未定价与本地部署）
+                mb = model_daily.setdefault(canonical, {}).setdefault(
+                    day, new_model_bucket())
+                msb = (model_daily_by_session.setdefault(canonical, {})
+                       .setdefault(sid, {}).setdefault(day, new_model_bucket()))
+                model_add_all(mb, p_tok, hit, miss, out_tok, tokens, tok_key, credit, peak)
+                model_add_all(msb, p_tok, hit, miss, out_tok, tokens, tok_key, credit, peak)
+                if hour is not None:
+                    mbh = hour_slot(model_hourly_by_day.setdefault(canonical, {}),
+                                    day, hour, new_model_bucket)
+                    msh = hour_slot(model_hourly_by_session_day.setdefault(
+                        canonical, {}).setdefault(sid, {}),
+                        day, hour, new_model_bucket)
+                    model_add_all(mbh, p_tok, hit, miss, out_tok, tokens, tok_key,
+                                  credit, peak)
+                    model_add_all(msh, p_tok, hit, miss, out_tok, tokens, tok_key,
+                                  credit, peak)
             sd = None
+            msd = None
             if sub_days is not None and day:
                 sd = sub_days.setdefault(day, new_sub_day())
-                sd["all_requests"] += 1
-                sd["all_tokens"] += tokens
-                sd["all_models"][model_raw] = sd["all_models"].get(model_raw, 0) + 1
-                sd["model_tokens"][model_raw] = sd["model_tokens"].get(model_raw, 0) + tokens
-                sd[tok_key] += tokens
-                if credit is None:
-                    sd["no_credit"] += 1
-                else:
-                    sd["credit"] += credit
-                    sd["credit_recs"] += 1
+                sub_add_all(sd, model_raw, tokens, tok_key, credit)
+                if m_sub is not None:
+                    msd = m_sub.setdefault(canonical, {}).setdefault(day, new_sub_day())
+                    sub_add_all(msd, model_raw, tokens, tok_key, credit)
             for st in targets:
                 st["all_requests"] += 1
                 st["all_tokens"] += tokens
@@ -1092,13 +1199,37 @@ def collect(ctx: Context) -> Snapshot:
                     bucket["tokens"] += tokens
                     for st in targets:
                         st["unpriced"][model_raw] += 1
+                        if model_filter:
+                            # 单模型视图/导出（--model-filter）：用量按全部记录统计，费用不折算，
+                            # 与界面模型视图的显示口径一致（requests/total 含未定价用量）
+                            st["requests"] += 1
+                            st["models"][model_raw] += 1
+                            st["prompt"] += p_tok
+                            st["hit"] += hit
+                            st["miss"] += miss
+                            st["output"] += out_tok
+                            st["total"] += tokens
+                            st["peak_requests" if peak else "offpeak_requests"] += 1
+                            if ts is not None:
+                                st["first_ts"] = (ts if st["first_ts"] is None
+                                                  else min(st["first_ts"], ts))
+                                st["last_ts"] = (ts if st["last_ts"] is None
+                                                 else max(st["last_ts"], ts))
+                    if model_filter and day:
+                        # 过滤导出时 daily/hourly 也按显示口径补齐流量（费用 0），
+                        # 保证 JSON 的 total / sessions / daily / hourly_by_day 聚合层一致
+                        zrec = (model_raw, p_tok, hit, miss, out_tok, ts, mid)
+                        bucket_add(daily_total.setdefault(day, new_daily()), zrec, 0.0,
+                                   peak, 0.0, 0.0)
+                        bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
+                            day, new_daily()), zrec, 0.0, peak, 0.0, 0.0)
+                        if hour is not None:
+                            bucket_add(hour_slot(hourly_by_day, day, hour, new_daily),
+                                       zrec, 0.0, peak, 0.0, 0.0)
+                            bucket_add(hour_slot(hourly_by_session_day.setdefault(sid, {}),
+                                                 day, hour, new_daily),
+                                       zrec, 0.0, peak, 0.0, 0.0)
                     continue
-            if args.peak == "all":
-                peak = True
-            elif args.peak == "off":
-                peak = False
-            else:
-                peak = is_peak(ts, ctx.holidays)
             cost = 0.0
             if mode != "local" and entry is not None:
                 rate = entry["peak"] if (peak and entry.get("peak")) else entry
@@ -1128,18 +1259,21 @@ def collect(ctx: Context) -> Snapshot:
                     st["first_ts"] = ts if st["first_ts"] is None else min(st["first_ts"], ts)
                     st["last_ts"] = ts if st["last_ts"] is None else max(st["last_ts"], ts)
             if sd is not None:
-                sd["requests"] += 1
-                sd["models"][model_raw] = sd["models"].get(model_raw, 0) + 1
-                sd["total"] += tokens
-                sd["cost"] += cost
-                sd["cost_wb"] += cost_wb
-                sd["cost_api"] += cost_api
-                sd["peak" if peak else "offpeak"] += 1
+                sub_add_priced(sd, model_raw, tokens, cost, cost_wb, cost_api, peak)
+            if msd is not None:
+                sub_add_priced(msd, model_raw, tokens, cost, cost_wb, cost_api, peak)
             if day:
                 bucket_add(daily_total.setdefault(day, new_daily()), rec, cost, peak,
                            cost_wb, cost_api)
                 bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
                     day, new_daily()), rec, cost, peak, cost_wb, cost_api)
+                # 单模型桶与全量桶同一 rec/成本口径，求和后应逐字段相等
+                for bkt in (mb, msb, mbh, msh):
+                    if bkt is None:
+                        continue
+                    bucket_add(bkt, rec, cost, peak, cost_wb, cost_api)
+                    if estimated:
+                        bkt["estimated"] += 1
                 if hour is not None:
                     bucket_add(hour_slot(hourly_by_day, day, hour, new_daily),
                                rec, cost, peak, cost_wb, cost_api)
@@ -1179,11 +1313,14 @@ def collect(ctx: Context) -> Snapshot:
             sub = new_stat(sp.stem)
             sub["title"] = sf.label or sf.title or sp.stem.replace("agent-", "")[:8]
             sub_days: dict[str, dict] = {}
-            apply(sf.records, [st, sub], sid, seen, sub_days=sub_days)
+            m_sub: dict[str, dict] = {}
+            apply(sf.records, [st, sub], sid, seen, sub_days=sub_days, m_sub=m_sub)
             if sub["all_requests"]:
                 subs.append(sub)
                 if sub_days:
                     sub_daily.setdefault(sid, {})[sp.stem] = sub_days
+                for m, days in m_sub.items():
+                    sub_model_daily.setdefault(m, {}).setdefault(sid, {})[sp.stem] = days
         if subs:
             seen_titles: dict[str, int] = {}
             for sub in subs:
@@ -1241,6 +1378,10 @@ def collect(ctx: Context) -> Snapshot:
         subagents=subagents, sub_daily=sub_daily, sub_files=sub_files,
         all_daily_by_session=all_daily, all_hourly_by_session=today_all_hourly,
         all_hourly_by_session_day=all_hourly_by_session_day,
+        model_daily_total=model_daily, model_daily_by_session=model_daily_by_session,
+        model_hourly_by_day=model_hourly_by_day,
+        model_hourly_by_session_day=model_hourly_by_session_day,
+        sub_model_daily=sub_model_daily,
     )
 
 
@@ -1280,11 +1421,14 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
              f" 数据目录 : {ctx.root}",
              f" 会话文件 : {snap.files} 个 jsonl + {snap.sub_files} 个子 agent / "
              f"{snap.usage_records:,} 条用量记录，"
-             f"纳入计费 {len(rows)} 个会话 / {total['requests']:,} 次请求",
+             f"纳入统计 {len(rows)} 个会话 / {total['requests']:,} 次请求",
              " 计价模型 : 按实际模型动态计价（官方价表：缓存命中 / 未命中 / 输出）"
              + ("；未定价模型按 Flash 价估算" if args.all_models else ""),
              f" 价格来源 : {ctx.price_source}  |  时段模式: {args.peak}",
              " 计价特例 : DeepSeek 分峰谷价；Kimi 另含缓存写入（5min/1h）"]
+    model_filter = canonical_model(str(getattr(args, "model_filter", "") or ""))
+    if model_filter:
+        lines.append(f" 模型视图 : {model_filter}（仅统计该模型，其余模型记录不计入）")
     if ctx.since or ctx.until:
         span_from = ctx.since.isoformat() if ctx.since else "最早"
         span_to = ctx.until.isoformat() if ctx.until else "最新"
@@ -1451,6 +1595,8 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
             "model_scope": "all_models_estimate" if args.all_models else "per_model",
             "since": ctx.since.isoformat() if ctx.since else None,
             "until": ctx.until.isoformat() if ctx.until else None,
+            "model_filter": canonical_model(
+                str(getattr(args, "model_filter", "") or "")) or None,
             "scanned_at": snap.scanned_at,
             "total": {**{k: v for k, v in total.items()
                          if k not in ("title", "models", "sid", "all_models", "model_tokens",
@@ -1557,6 +1703,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--title", default="", help="只统计标题包含该关键词的会话")
     ap.add_argument("--all-models", action="store_true",
                     help="未定价模型按 deepseek-flash 价估算（结果标注为估算）")
+    ap.add_argument("--model-filter", default="",
+                    help="只统计单个规范模型（如 deepseek-flash / glm-5.3-flash，别名自动归一）")
     ap.add_argument("--include-pro", action="store_true",
                     help="已废弃（保留兼容）：deepseek-v4-pro 现按官方价单独计价")
     ap.add_argument("--exclude-current", action="store_true",
