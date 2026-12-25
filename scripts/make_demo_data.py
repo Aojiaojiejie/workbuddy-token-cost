@@ -53,11 +53,17 @@ SUBAGENTS = {"demo-002": ["grid", "prism", "ink"], "demo-006": ["flux"]}
 
 
 def prepare(out: Path, force: bool) -> None:
-    if out.exists() and any(out.iterdir()):
-        if not force and not (out / MARKER).exists():
-            raise SystemExit(f"{out} is not empty and is not a demo-data directory; "
-                             "pass --force to overwrite it.")
-        shutil.rmtree(out)
+    if out == ROOT or out == Path.home().resolve() or out.parent == out:
+        raise SystemExit(f"Refusing to use a protected directory as demo output: {out}")
+    if out.exists():
+        if not out.is_dir():
+            raise SystemExit(f"{out} exists and is not a directory.")
+        if any(out.iterdir()):
+            if not (out / MARKER).exists():
+                raise SystemExit(f"{out} is not empty and is not a demo-data directory; refusing to overwrite.")
+            if not force:
+                raise SystemExit(f"{out} already contains demo data; pass --force to overwrite it.")
+            shutil.rmtree(out)
     (out / "projects" / "demo-project").mkdir(parents=True, exist_ok=True)
     (out / "sessions").mkdir(exist_ok=True)
     (out / MARKER).write_text("synthetic fixture\n", encoding="utf-8")
@@ -69,56 +75,58 @@ def build(out: Path, days: int, seed: int) -> None:
     start = today - timedelta(days=days - 1)
 
     con = sqlite3.connect(out / "workbuddy.db")
-    con.execute(
-        "create table sessions "
-        "(id text primary key, title text, custom_title text, model text, "
-        " status text, created_at text, updated_at text)"
-    )
-
-    for sid, title, model, weight in SESSIONS:
-        records = [{"type": "ai-title", "content": title}]
-        for offset in range(days):
-            day = start + timedelta(days=offset)
-            day_weight = weight * (0.55 if day.weekday() >= 5 else 1.0)
-            if rnd.random() > day_weight:
-                continue
-            for _ in range(rnd.randint(4, 26)):
-                hour = rnd.choice([9, 10, 11, 14, 15, 16, 17, 20, 21, 22])
-                moment = datetime(day.year, day.month, day.day, hour,
-                                  rnd.randrange(60), rnd.randrange(60), tzinfo=CN_TZ)
-                prompt = rnd.randint(18_000, 140_000)
-                hit_ratio = rnd.uniform(0.94, 0.995)
-                hit = int(prompt * hit_ratio)
-                out_tokens = rnd.randint(600, 9_000)
-                mid = f"{sid}-{moment.timestamp():.0f}-{rnd.randrange(100000)}"
-                usage = {
-                    "prompt_tokens": prompt,
-                    "prompt_cache_hit_tokens": hit,
-                    "prompt_cache_miss_tokens": prompt - hit,
-                    "completion_tokens": out_tokens,
-                }
-                provider = {"model": model, "messageId": mid, "rawUsage": usage}
-                if sid in CUSTOM_LOCAL:
-                    provider["requestModelId"] = f"custom-local:{model}"
-                else:
-                    usage["credit"] = demo_credit(hit, prompt - hit, out_tokens)
-                records.append({
-                    "timestamp": int(moment.timestamp() * 1000),
-                    "id": mid,
-                    "providerData": provider,
-                })
-        path = out / "projects" / "demo-project" / f"{sid}.jsonl"
-        path.write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
-            encoding="utf-8",
+    try:
+        con.execute(
+            "create table sessions "
+            "(id text primary key, title text, custom_title text, model text, "
+            " status text, created_at text, updated_at text)"
         )
-        for agent in SUBAGENTS.get(sid, []):
-            write_subagent(out, sid, agent, start, days, rnd)
-        con.execute("insert into sessions values (?,?,?,?,?,?,?)",
-                    (sid, title, "", model, "idle", "", ""))
 
-    con.commit()
-    con.close()
+        for sid, title, model, weight in SESSIONS:
+            records = [{"type": "ai-title", "content": title}]
+            for offset in range(days):
+                day = start + timedelta(days=offset)
+                day_weight = weight * (0.55 if day.weekday() >= 5 else 1.0)
+                if rnd.random() > day_weight:
+                    continue
+                for _ in range(rnd.randint(4, 26)):
+                    hour = rnd.choice([9, 10, 11, 14, 15, 16, 17, 20, 21, 22])
+                    moment = datetime(day.year, day.month, day.day, hour,
+                                      rnd.randrange(60), rnd.randrange(60), tzinfo=CN_TZ)
+                    prompt = rnd.randint(18_000, 140_000)
+                    hit_ratio = rnd.uniform(0.94, 0.995)
+                    hit = int(prompt * hit_ratio)
+                    out_tokens = rnd.randint(600, 9_000)
+                    mid = f"{sid}-{moment.timestamp():.0f}-{rnd.randrange(100000)}"
+                    usage = {
+                        "prompt_tokens": prompt,
+                        "prompt_cache_hit_tokens": hit,
+                        "prompt_cache_miss_tokens": prompt - hit,
+                        "completion_tokens": out_tokens,
+                    }
+                    provider = {"model": model, "messageId": mid, "rawUsage": usage}
+                    if sid in CUSTOM_LOCAL:
+                        provider["requestModelId"] = f"custom-local:{model}"
+                    else:
+                        usage["credit"] = demo_credit(hit, prompt - hit, out_tokens)
+                    records.append({
+                        "timestamp": int(moment.timestamp() * 1000),
+                        "id": mid,
+                        "providerData": provider,
+                    })
+            path = out / "projects" / "demo-project" / f"{sid}.jsonl"
+            path.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+            for agent in SUBAGENTS.get(sid, []):
+                write_subagent(out, sid, agent, start, days, rnd)
+            con.execute("insert into sessions values (?,?,?,?,?,?,?)",
+                        (sid, title, "", model, "idle", "", ""))
+
+        con.commit()
+    finally:
+        con.close()
 
     # Mark one session as the "current" interactive window; the GUI can exclude it.
     (out / "sessions" / "current.json").write_text(

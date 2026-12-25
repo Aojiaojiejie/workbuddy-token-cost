@@ -414,7 +414,7 @@ def test_export_includes_subagent_fields(tmp_path):
     head = (tmp_path / "o.csv").read_text(encoding="utf-8-sig").splitlines()[0]
     assert head.endswith("sub_agents,sub_requests,sub_tokens,sub_cost_cny,other_models,"
                          "credits,credit_records,no_credit_records,"
-                         "cost_api_cny,tokens_api,tokens_local")
+                         "cost_api_cny,tokens_api,tokens_local,account")
     payload = json.loads((tmp_path / "o.json").read_text(encoding="utf-8"))
     session = payload["sessions"][0]
     assert session["subagents_detail"][0]["name"] == "prism"
@@ -644,9 +644,9 @@ def test_collect_archives_hourly_for_every_day(tmp_path):
     # 未定价模型的积分仍进入 22:00 小时桶（与日桶口径一致）
     h22 = snap.hourly_total_by_day[day1][22]
     assert h22["credit"] == pytest.approx(3.0) and h22["requests"] == 0
-    # 自付 API（custom-local）只计 cost，不计 cost_wb，且无积分记录
+    # 自付 API（custom-local）只计 cost，不计 cost_wb；通用积分/无积分记录只统计平台调用
     h20 = snap.hourly_total_by_day[day1][20]
-    assert h20["cost"] > 0 and h20["cost_wb"] == 0.0 and h20["no_credit"] == 1
+    assert h20["cost"] > 0 and h20["cost_wb"] == 0.0 and h20["no_credit"] == 0
 
     # 会话级小时桶与日桶逐项一致
     for sid, days in snap.daily_by_session.items():

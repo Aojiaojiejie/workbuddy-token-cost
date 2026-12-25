@@ -51,6 +51,11 @@ demo-data/
 # ---- Logs / temp ----
 *.log
 *.tmp
+/logs/
+# 历史交付素材：含实机截图/临时渲染产物，不入库（合成素材见 docs/images）
+/docs/v581_assets/
+/docs/v5811_assets/
+/docs/v590_assets/
 
 # ---- Editors / OS ----
 .vscode/

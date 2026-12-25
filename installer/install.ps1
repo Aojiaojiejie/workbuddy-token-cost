@@ -64,9 +64,53 @@ function Stop-RunningApp {
         $procs = Get-Process -Name $name -ErrorAction SilentlyContinue
         if ($procs) {
             $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+            foreach ($p in $procs) {
+                try { $p | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue } catch { }
+            }
             Start-Sleep -Milliseconds 300
         }
     }
+}
+
+function Copy-WithRetry {
+    param([string]$Source, [string]$Destination)
+    for ($i = 0; $i -lt 8; $i++) {
+        try {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+            return
+        }
+        catch {
+            if ($i -eq 7) { throw }
+            Start-Sleep -Milliseconds 400
+        }
+    }
+}
+
+function Test-ProtectedPath {
+    param([string]$Dir)
+    if (-not $Dir) { return $true }
+    $trimmedInput = $Dir.Trim()
+    if ($trimmedInput -match '^[A-Za-z]:\\?$') { return $true }
+    try { $full = [System.IO.Path]::GetFullPath($Dir) } catch { return $true }
+    $trim = $full.TrimEnd('\')
+    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+    if (-not $trim -or -not $root) { return $true }
+    if ($trim -ieq $root) { return $true }
+    $protected = @(
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:USERPROFILE
+    )
+    foreach ($path in $protected) {
+        if ($path) {
+            $pf = [System.IO.Path]::GetFullPath($path).TrimEnd('\')
+            if ($trim -ieq $pf) { return $true }
+        }
+    }
+    return $false
 }
 
 # ---------------------------------------------------------------- locate payload
@@ -97,19 +141,41 @@ if (-not (Test-Path $cliPath)) {
 
 # ---------------------------------------------------------------- verify checksums
 $sumFile = Join-Path $SourceDir "SHA256SUMS.txt"
-if (Test-Path $sumFile) {
-    Write-Step "Verifying SHA256 checksums"
-    foreach ($line in Get-Content -LiteralPath $sumFile) {
-        if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
-            $expected = $matches[1].ToUpperInvariant()
-            $name = $matches[2]
-            $file = Join-Path $SourceDir $name
-            if (Test-Path $file) {
-                $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToUpperInvariant()
-                if ($actual -ne $expected) {
-                    Fail "Checksum mismatch for $name. Refusing to install."
-                }
-            }
+if (-not (Test-Path -LiteralPath $sumFile)) {
+    Fail "SHA256SUMS.txt not found next to the executables. Refusing to install unverified files."
+}
+Write-Step "Verifying SHA256 checksums"
+$sums = @{}
+foreach ($line in Get-Content -LiteralPath $sumFile) {
+    $trimmed = $line.Trim()
+    if (-not $trimmed) { continue }
+    if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+        $sums[$matches[2]] = $matches[1].ToUpperInvariant()
+    }
+    else {
+        Fail "Malformed line in SHA256SUMS.txt: $trimmed"
+    }
+}
+foreach ($required in @($GuiExe, $CliExe)) {
+    if (-not $sums.ContainsKey($required)) {
+        Fail "SHA256SUMS.txt does not contain an entry for $required. Refusing to install."
+    }
+    $file = Join-Path $SourceDir $required
+    if (-not (Test-Path -LiteralPath $file)) {
+        Fail "Missing payload file: $file"
+    }
+    $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($actual -ne $sums[$required]) {
+        Fail "Checksum mismatch for $required. Refusing to install."
+    }
+}
+foreach ($name in $sums.Keys) {
+    if ($name -in @($GuiExe, $CliExe)) { continue }
+    $file = Join-Path $SourceDir $name
+    if (Test-Path -LiteralPath $file) {
+        $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($actual -ne $sums[$name]) {
+            Fail "Checksum mismatch for $name. Refusing to install."
         }
     }
 }
@@ -118,30 +184,40 @@ if (Test-Path $sumFile) {
 if (-not $InstallDir) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\$AppId"
 }
+if (Test-ProtectedPath $InstallDir) {
+    Fail "Refusing to install into a protected directory: $InstallDir"
+}
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 
-$forbidden = @(
-    [System.IO.Path]::GetPathRoot($InstallDir),
-    $env:SystemRoot,
-    $env:ProgramFiles,
-    ${env:ProgramFiles(x86)},
-    $env:LOCALAPPDATA,
-    $env:APPDATA,
-    $env:USERPROFILE
-)
-foreach ($path in $forbidden) {
-    if ($path -and ($InstallDir -ieq ([System.IO.Path]::GetFullPath($path)).TrimEnd('\'))) {
-        Fail "Refusing to install into a protected directory: $InstallDir"
+# Only allow: a new/empty directory, an existing install with our marker, or a same-named
+# directory that already contains our exe (migration). Never turn an arbitrary existing
+# directory (e.g. %LOCALAPPDATA%\Programs) into an uninstall deletion target.
+if (Test-Path -LiteralPath $InstallDir) {
+    if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+        Fail "InstallDir exists and is not a directory: $InstallDir"
+    }
+    $hasMarker = Test-Path -LiteralPath (Join-Path $InstallDir ".workbuddy-token-cost")
+    $hasOurExe = (Test-Path -LiteralPath (Join-Path $InstallDir $GuiExe)) -or (Test-Path -LiteralPath (Join-Path $InstallDir $CliExe))
+    $leaf = Split-Path $InstallDir -Leaf
+    $entries = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+    if ($entries.Count -gt 0 -and -not $hasMarker) {
+        if (-not ($hasOurExe -and ($leaf -ieq $AppId))) {
+            Fail "Refusing to install into a non-empty directory not owned by ${AppName} - $InstallDir"
+        }
     }
 }
 
 # ---------------------------------------------------------------- version
 $productVersion = (Get-Item -LiteralPath $guiPath).VersionInfo.ProductVersion
 if (-not $productVersion) {
-    $productVersion = "5.8.0.0"
+    Fail "Cannot determine ProductVersion from $GuiExe."
 }
-$parts = $productVersion.Split('.')
-$displayVersion = ($parts[0..([Math]::Min(2, $parts.Length - 1))] -join '.')
+if ($productVersion -match '^(\d+\.\d+\.\d+)\.0$') {
+    $displayVersion = $matches[1]
+}
+else {
+    $displayVersion = $productVersion
+}
 
 Write-Step "Installing $AppName $displayVersion"
 Write-Host "    From : $SourceDir"
@@ -167,19 +243,19 @@ if ($running.Count -gt 0) {
 
 # ---------------------------------------------------------------- copy files
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-Copy-Item -LiteralPath $guiPath -Destination (Join-Path $InstallDir $GuiExe) -Force
-Copy-Item -LiteralPath $cliPath -Destination (Join-Path $InstallDir $CliExe) -Force
+Copy-WithRetry -Source $guiPath -Destination (Join-Path $InstallDir $GuiExe)
+Copy-WithRetry -Source $cliPath -Destination (Join-Path $InstallDir $CliExe)
 
 foreach ($scriptName in @("install.ps1", "uninstall.ps1")) {
     $scriptPath = Join-Path $PSScriptRoot $scriptName
     if (Test-Path $scriptPath) {
-        Copy-Item -LiteralPath $scriptPath -Destination (Join-Path $InstallDir $scriptName) -Force
+        Copy-WithRetry -Source $scriptPath -Destination (Join-Path $InstallDir $scriptName)
     }
 }
 
 $licensePath = Join-Path $SourceDir "LICENSE"
 if (Test-Path $licensePath) {
-    Copy-Item -LiteralPath $licensePath -Destination (Join-Path $InstallDir "LICENSE") -Force
+    Copy-WithRetry -Source $licensePath -Destination (Join-Path $InstallDir "LICENSE")
 }
 else {
     Write-Host "    [WARN] LICENSE not found in payload; MIT redistribution requires it." -ForegroundColor Yellow

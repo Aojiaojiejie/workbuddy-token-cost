@@ -193,7 +193,9 @@ def test_local_self_api_and_scope_toggle_in_gui(qapp, tmp_path):
         qapp.processEvents()
         assert win.scope_btn.text() == "自付 API"
         assert win.chart_total.text() == gui_app.fmt_money(total["cost_api"])
-        assert "平台" in win.kpi_cost.sub.toolTip() and "本地 ¥0" in win.kpi_cost.sub.toolTip()
+        # 自付口径 Tokens 不含本地部署，不再附带「本地 ¥0」说明；平台/自付分项始终展示
+        assert "平台" in win.kpi_cost.sub.toolTip() and "自付" in win.kpi_cost.sub.toolTip()
+        assert "本地 ¥0" not in win.kpi_cost.sub.toolTip()
         for sid, vals in win._spark_days().items():
             for day, v in vals:
                 assert v == pytest.approx(buckets.get(sid, {}).get(day, {}).get("cost_api", 0.0))
@@ -216,7 +218,7 @@ def test_local_self_api_and_scope_toggle_in_gui(qapp, tmp_path):
 
 
 def test_unpriced_counts_are_scoped_to_selected_range(qapp, tmp_path):
-    """回归：今天视图不应把 10 天前的未定价请求算进「另 N 次未定价」。"""
+    """回归：全部调用口径的请求数按当前区间重算，不含区间外未定价请求。"""
     root = tmp_path / "wb"
     now = datetime.now(core.CN_TZ)
     old = now - timedelta(days=10)
@@ -235,11 +237,15 @@ def test_unpriced_counts_are_scoped_to_selected_range(qapp, tmp_path):
         qapp.processEvents()
         assert win._other_totals(win.rows) == (0, 0)
         assert "未定价" not in win.kpi_req.sub.toolTip()
+        assert win.view_rows[0]["requests"] == 1
         win.on_range_changed("30d")
         qapp.processEvents()
+        # 全部调用含未定价记录：今天 1 次 + 10 天前 3 次；不再靠「另 N 次未定价」提示拼接口径
         req, tok = win._other_totals(win.rows)
-        assert req == 3 and tok == 3300
-        assert "未定价" in win.kpi_req.sub.toolTip()
+        assert (req, tok) == (0, 0)
+        assert win.view_rows[0]["requests"] == 4
+        assert "未定价" not in win.kpi_req.sub.toolTip()
+        assert "4" in win.kpi_req.value.text()
     finally:
         win.close()
         qapp.processEvents()

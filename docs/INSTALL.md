@@ -15,7 +15,7 @@
 ### 1.1 从 Release 包安装（推荐）
 
 ```text
-WorkBuddyTokenCost-5.8.0-win64.zip
+WorkBuddyTokenCost-5.9.0-win64.zip
 ├── WorkBuddyTokenCost.exe
 ├── WorkBuddyTokenCost_CLI.exe
 ├── LICENSE
@@ -71,7 +71,8 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 | `-NoShortcuts` | 开关 | 关 | 不创建桌面/开始菜单快捷方式（便携或 CI 用） |
 | `-Silent` | 开关 | 关 | 不交互；自动关闭正在运行的实例 |
 
-安装器会在 `-SourceDir` 中发现 `SHA256SUMS.txt` 时逐个校验文件哈希，不匹配则拒绝安装。
+安装器要求 `-SourceDir` 中存在 `SHA256SUMS.txt`，并强制校验 GUI 与 CLI 两个 exe 以及清单内
+其他存在的文件；清单缺失、条目缺失、格式错误或任一哈希不匹配都会拒绝安装。
 
 ### 1.5 安装足迹
 
@@ -110,11 +111,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\uninstall.ps1 -S
 
 ### 2.3 安全护栏
 
-卸载器只删除满足以下任一条件的目录：
+卸载器只处理满足以下任一条件且能确认归属的目录：
 
 - 目录内存在安装器写入的标记文件 `.workbuddy-token-cost`；或
-- 目录名恰为 `WorkBuddyTokenCost`。
+- 目录名恰为 `WorkBuddyTokenCost` 且内含本应用的 `WorkBuddyTokenCost.exe` / `WorkBuddyTokenCost_CLI.exe`。
 
+卸载只删除安装器写入的已知文件，目录内仍有其他文件时保留目录；快捷方式仅在其目标位于安装目录内时删除。
 同时拒绝磁盘根目录、`%SystemRoot%`、`%ProgramFiles%`、`%LOCALAPPDATA%`、
 `%APPDATA%`、`%USERPROFILE%` 等受保护路径，避免手误 `-InstallDir` 造成误删。
 

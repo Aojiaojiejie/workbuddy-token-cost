@@ -643,9 +643,21 @@ def test_closing_windows_closes_open_range_popup(qapp, tmp_path):
         dpopup = dlg._range_popup
         assert dpopup is not None and dpopup.isVisible()
         win.close()
-        wait_until(qapp, lambda: win._range_popup is None and dlg._range_popup is None
-                   and not dlg.isVisible(), timeout=3.0)
-        assert win._range_popup is None and dlg._range_popup is None
+
+        def _closed():
+            if win._range_popup is not None:
+                return False
+            try:
+                return dlg._range_popup is None and not dlg.isVisible()
+            except RuntimeError:
+                return True  # deleteLater 已执行
+
+        wait_until(qapp, _closed, timeout=3.0)
+        assert win._range_popup is None
+        try:
+            assert dlg._range_popup is None
+        except RuntimeError:
+            pass
         for p in (popup, dpopup):
             try:
                 assert not p.isVisible()
@@ -710,6 +722,8 @@ def _seed_hourly_day(root, today: date) -> date:
                out=500_000, credit=3.0),
         _usage(_ts(d, 15, 30), "b3", model="deepseek-flash", prompt=2_000_000, hit=0,
                out=1_000_000, request_model_id="custom-local:deepseek-flash"),
+        # 平台调用但无 credit 字段：用于验证通用积分缺失提示只统计平台记录
+        _usage(_ts(d, 14, 30), "b4", prompt=600_000, hit=300_000, out=100_000),
         _usage(_ts(d + timedelta(days=1), 8, 0), "n1", prompt=1_000_000, hit=1_000_000,
                out=0, credit=8.0),
     ])
@@ -802,7 +816,9 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
             assert win.chart._color.name().lower() == color.lower()
             assert win.chart_title.text() == win._metric_meta()[0]
             if key == "credits":
-                assert "1 条无积分记录" in win.chart._points[15]["tip"]
+                assert "1 条无积分记录" in win.chart._points[14]["tip"]
+                # 15:00 是自付 API（custom-local），不产生平台积分，也不算平台“无积分记录”
+                assert "无积分记录" not in win.chart._points[15]["tip"]
         win.metric_seg.set_value("cost")
         win.on_metric_changed("cost")
         qapp.processEvents()
@@ -907,7 +923,8 @@ def test_historical_single_day_shows_hourly_chart(qapp, tmp_path):
         truth_prev = core.collect(replace(win.ctx, args=copy.copy(win.ctx.args),
                                           since=prev, until=prev))
         prev_alpha = next(r for r in truth_prev.rows if r["sid"] == "alpha")
-        assert prev_alpha["cost"] > 1
+        # 费用按 token 价计算，与 credit 无固定换算；周五运行时前一天是闲时周末，约 ¥0.68。
+        assert prev_alpha["cost"] > 0 and prev_alpha["credit"] == pytest.approx(10.0)
         assert dlg.main_total.text() == gui_app.fmt_money(prev_alpha["cost"])
         assert dlg.main_total.text() != "¥0.00"
         assert [dlg.tbl.item(i, 0).text() for i in range(dlg.tbl.rowCount())] == [
@@ -1007,7 +1024,9 @@ def test_single_day_detail_unbilled_only_session(qapp, tmp_path):
         assert win.chart_total.text() == "¥0.00"
         assert len(win.view_rows) == 1
         row = win.view_rows[0]
-        assert row["requests"] == 0 and row["credit"] == pytest.approx(2.5)
+        # 全部调用口径含未定价记录：请求数如实统计为 1，费用列显示「未定价」
+        assert row["requests"] == 1 and row["credit"] == pytest.approx(2.5)
+        assert win.table.item(0, 11).text() == "未定价"
         assert "2.5" in win.kpi_credit.value.text()
 
         win.open_detail(row)
@@ -1016,12 +1035,14 @@ def test_single_day_detail_unbilled_only_session(qapp, tmp_path):
         assert dlg.range_key == "custom" and (dlg.custom_start, dlg.custom_end) == (d, d)
         buckets, keys, hourly, day_iso = dlg._source()
         assert hourly and keys == list(range(24)) and day_iso == d.isoformat()
-        assert buckets == {}
+        assert set(buckets) == {13}
         assert dlg.main_total.text() == "¥0.00"
         assert "未定价模型" in dlg.main_chart._empty
         assert len(dlg.main_chart._points) == 24
         assert dlg.tbl.rowCount() == 1
         assert dlg.tbl.item(0, 0).text() == f"{d.isoformat()} 13:00"
+        assert dlg.tbl.item(0, 1).text() == "1"
+        assert dlg.tbl.item(0, 6).text() == "未定价"
         assert dlg.tbl.item(0, 5).text() == "2.5"
         assert "2.5" in dlg.k_credit.value.text()
         assert dlg.mode_seg.isHidden()

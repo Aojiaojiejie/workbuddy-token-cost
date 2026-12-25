@@ -110,6 +110,18 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { Fail "pyflakes reported issues." }
 }
 
+if (-not $CliOnly) {
+    Write-Step "Cleaning stale release artifacts"
+    if (Test-Path -LiteralPath "dist") {
+        Get-ChildItem -LiteralPath "dist" -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -like "WorkBuddyTokenCost+V*" -or
+                $_.Name -like "WorkBuddyTokenCost-*-win64.zip"
+            } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 Write-Step "Building CLI"
 & $python -m PyInstaller --noconfirm --clean WorkBuddyTokenCost_CLI.spec
 if ($LASTEXITCODE -ne 0) { Fail "CLI build failed." }
@@ -124,6 +136,20 @@ if (-not $CliOnly) {
     if (-not (Test-Path "dist\WorkBuddyTokenCost.exe")) {
         Fail "dist\WorkBuddyTokenCost.exe was not produced."
     }
+}
+
+$shortVersion = ""
+if (-not $CliOnly) {
+    $productVersion = (Get-Item "dist\WorkBuddyTokenCost.exe").VersionInfo.ProductVersion
+    if ($productVersion -notmatch '^\d+(\.\d+)+$') {
+        Fail "Invalid ProductVersion '$productVersion' in version resource."
+    }
+    # a.b.c.0 -> a.b.c; keep 4-part hotfix versions (a.b.c.d) intact so ZIP names do not collide
+    $shortVersion = $productVersion -replace '\.0$', ''
+    Copy-Item -LiteralPath "dist\WorkBuddyTokenCost.exe" `
+        -Destination "dist\WorkBuddyTokenCost+V$shortVersion.exe" -Force
+    Copy-Item -LiteralPath "dist\WorkBuddyTokenCost_CLI.exe" `
+        -Destination "dist\WorkBuddyTokenCost+V${shortVersion}_CLI.exe" -Force
 }
 
 Write-Step "Writing checksums"
@@ -151,13 +177,7 @@ if ($CliOnly) {
 }
 
 Write-Step "Packaging release zip"
-$productVersion = (Get-Item "dist\WorkBuddyTokenCost.exe").VersionInfo.ProductVersion
-if ($productVersion -match '^(\d+\.\d+\.\d+)') {
-    $shortVersion = $matches[1]
-}
-else {
-    $shortVersion = "0.0.0"
-}
+if (-not $shortVersion) { Fail "Release version was not resolved." }
 
 $stage = Join-Path $PSScriptRoot "build\package"
 if (Test-Path $stage) {

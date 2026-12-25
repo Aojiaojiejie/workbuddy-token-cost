@@ -31,6 +31,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import re
 import sqlite3
 import sys
@@ -41,14 +42,13 @@ import unicodedata
 import urllib.request
 import zlib
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "5.8.0"
+VERSION = "5.9.0"
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
 # 腾讯混元页面解压后约 4.8 MB；上限挡住异常超大响应，同时容纳该页
@@ -145,10 +145,30 @@ def enable_vt_mode() -> bool:
         return False
 
 
+# 单条记录 token 上限（1 万亿）：挡住畸形超大整数在费用换算/报表格式化时溢出。
+MAX_TOKENS_PER_REQUEST = 1_000_000_000_000
+# 单百万 token 价格上限（100 万元）：极端有限价叠加大量 token 会产生 inf 费用。
+MAX_PRICE_PER_MILLION = 1_000_000.0
+# 单条记录积分上限（1 万亿）：畸形超大 credit 相加会把积分合计推成 inf（导出成非法 JSON Infinity）。
+MAX_CREDIT_PER_RECORD = 1_000_000_000_000.0
+# 实时刷新间隔允许范围（秒），与 GUI Scanner 一致：过小忙等，过大 time.sleep 会抛 OverflowError。
+MIN_WATCH_INTERVAL = 0.1
+MAX_WATCH_INTERVAL = 86400.0
+# 实时循环的休眠入口单独暴露：测试替换它即可验证溢出兜底，不用改全局 time.sleep。
+_SLEEP = time.sleep
+
+
 def _num(value) -> float:
-    v = float(value)
+    if isinstance(value, bool):
+        raise ValueError("价格不能是布尔值")
+    try:
+        v = float(value)
+    except OverflowError:
+        raise ValueError("价格超出可表示范围") from None
     if not math.isfinite(v) or v < 0:
         raise ValueError("价格必须是非负有限数")
+    if v > MAX_PRICE_PER_MILLION:
+        raise ValueError("价格超出上限")
     return v
 
 
@@ -162,7 +182,7 @@ def _clean_entry(entry) -> dict | None:
         return None
     try:
         hit, miss, out = _num(entry["hit"]), _num(entry["miss"]), _num(entry["out"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if not _valid_rates(hit, miss, out):
         return None
@@ -174,7 +194,7 @@ def _clean_entry(entry) -> dict | None:
     if isinstance(peak, dict):
         try:
             ph, pm, po = _num(peak["hit"]), _num(peak["miss"]), _num(peak["out"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return None
         if _valid_rates(ph, pm, po):
             clean["peak"] = {"hit": ph, "miss": pm, "out": po}
@@ -185,7 +205,7 @@ def _clean_entry(entry) -> dict | None:
             if key in cw:
                 try:
                     vals[key] = _num(cw[key])
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
         if vals:
             clean["cache_write"] = vals
@@ -442,68 +462,159 @@ def fetch_vendor_prices(vendor: str, timeout: float = 10.0) -> dict:
     return entries
 
 
+_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_CACHE_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_cache_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve()) if path else str(path)
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = _CACHE_LOCKS[key] = threading.Lock()
+        return lock
+
+
+@contextmanager
+def _price_cache_lock(path: Path):
+    """串行化多个进程/线程对同一价表缓存的读-改-写，避免成功更新互相覆盖。"""
+    thread_lock = _thread_cache_lock(path)
+    with thread_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(path.name + ".lock")
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                deadline = time.monotonic() + 15.0
+                while True:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+
 def refresh_price_book(current_book: dict, cache_path: Path | str | None = None,
                        timeout: float = 10.0) -> dict:
     """并发拉取 5 家官方定价页；成功厂商整体替换，失败厂商保留原价并写回缓存。"""
     results: dict[str, tuple[bool, dict, str]] = {}
-    pool = ThreadPoolExecutor(max_workers=len(VENDOR_SOURCES))
-    try:
-        futs = {pool.submit(fetch_vendor_prices, v, timeout): v for v in VENDOR_SOURCES}
+    done_q: queue.Queue = queue.Queue()
+
+    def worker(vendor: str) -> None:
         try:
-            # 总体等待只比单请求超时多 5 秒，保证 GUI 关窗等待能覆盖
-            for fut in as_completed(futs, timeout=timeout + 5):
-                vendor = futs[fut]
-                try:
-                    raw_entries = fut.result()
-                    cleaned: dict[str, dict] = {}
-                    for key, entry in raw_entries.items():
-                        candidate = dict(entry) if isinstance(entry, dict) else {}
-                        candidate.setdefault("vendor", vendor)
-                        clean = _clean_entry(candidate)
-                        if clean is None:
-                            raise ValueError(f"非法价格条目: {key}")
-                        cleaned[str(key).lower()] = clean
-                    results[vendor] = (True, cleaned, "")
-                except Exception as exc:
-                    results[vendor] = (False, {}, f"{type(exc).__name__}: {exc}")
-        except (TimeoutError, FuturesTimeoutError):
-            pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+            done_q.put((vendor, True, fetch_vendor_prices(vendor, timeout)))
+        except Exception as exc:
+            done_q.put((vendor, False, f"{type(exc).__name__}: {exc}"))
+
+    # 守护线程：超时后不必等待慢速网络请求结束，也不会在 CLI 退出时拖住进程
+    for vendor in VENDOR_SOURCES:
+        threading.Thread(target=worker, args=(vendor,), daemon=True,
+                         name=f"price-fetch-{vendor}").start()
+    deadline = time.monotonic() + max(0.0, timeout) + 5.0
+    for _ in VENDOR_SOURCES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            vendor, ok, payload = done_q.get(timeout=remaining)
+        except queue.Empty:
+            break
+        if not ok:
+            results[vendor] = (False, {}, payload)
+            continue
+        raw_entries = payload
+        try:
+            cleaned: dict[str, dict] = {}
+            for key, entry in raw_entries.items():
+                candidate = dict(entry) if isinstance(entry, dict) else {}
+                candidate.setdefault("vendor", vendor)
+                clean = _clean_entry(candidate)
+                if clean is None:
+                    raise ValueError(f"非法价格条目: {key}")
+                cleaned[str(key).lower()] = clean
+            results[vendor] = (True, cleaned, "")
+        except Exception as exc:
+            results[vendor] = (False, {}, f"{type(exc).__name__}: {exc}")
 
     path = Path(cache_path) if cache_path else price_cache_path()
-    try:
-        old = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        old = {}
-    old_vendors = old.get("vendors") if isinstance(old, dict) else None
-    if not isinstance(old_vendors, dict):
-        old_vendors = {}
-
     now = time.time()
-    book = copy.deepcopy(current_book)
     vendor_rows = []
-    vendor_meta = dict(old_vendors)
-    ok = 0
-    for vendor, (name, url) in VENDOR_SOURCES.items():
-        success, entries, error = results.get(vendor, (False, {}, "TimeoutError: 请求超时"))
-        if success:
-            ok += 1
-            for key in [k for k, e in book.items() if e.get("vendor") == vendor]:
-                del book[key]
-            book.update(entries)
-            vendor_meta[vendor] = {"fetched_at": now, "source": url}
-        vendor_rows.append({"id": vendor, "name": name, "ok": success,
-                            "count": len(entries), "error": error, "url": url})
-
     cache_saved = False
     cache_error = ""
-    if ok:
+    ok = 0
+    book = copy.deepcopy(current_book)
+
+    ok_vendors = [(v, results[v][1]) for v in VENDOR_SOURCES
+                  if v in results and results[v][0]]
+    if ok_vendors:
         try:
-            _write_price_cache(path, book, now, vendor_meta)
-            cache_saved = True
-        except OSError as exc:
-            cache_error = str(exc)
+            with _price_cache_lock(path):
+                try:
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    existing = {}
+                old_vendors = existing.get("vendors") if isinstance(existing, dict) else None
+                if not isinstance(old_vendors, dict):
+                    old_vendors = {}
+                cached_book, cached_src, _ = load_price_book(use_cache=True, cache_path=path)
+                # 以磁盘上的最新缓存为底（其他实例刚更新的厂商不丢），无有效缓存时用当前内存价表
+                base_book = cached_book if "本地价表" in cached_src else copy.deepcopy(current_book)
+                vendor_meta = dict(old_vendors)
+                for vendor, entries in ok_vendors:
+                    ok += 1
+                    for key in [k for k, e in base_book.items()
+                                if isinstance(e, dict) and e.get("vendor") == vendor]:
+                        del base_book[key]
+                    base_book.update(entries)
+                    vendor_meta[vendor] = {"fetched_at": now, "source": VENDOR_SOURCES[vendor][1]}
+                book = base_book
+                try:
+                    _write_price_cache(path, book, now, vendor_meta)
+                    cache_saved = True
+                except Exception as exc:
+                    cache_error = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            cache_error = f"{type(exc).__name__}: {exc}"
+            ok = sum(1 for v in VENDOR_SOURCES if v in results and results[v][0])
+            # 锁不可用时退化为仅合并本次成功厂商到当前价表
+            for vendor, entries in ok_vendors:
+                for key in [k for k, e in book.items()
+                            if isinstance(e, dict) and e.get("vendor") == vendor]:
+                    del book[key]
+                book.update(entries)
+    else:
+        book = copy.deepcopy(current_book)
+
+    for vendor, (name, url) in VENDOR_SOURCES.items():
+        success, entries, error = results.get(vendor, (False, {}, "TimeoutError: 请求超时"))
+        vendor_rows.append({"id": vendor, "name": name, "ok": success,
+                            "count": len(entries), "error": error, "url": url})
 
     return {"ok": ok, "failed": len(VENDOR_SOURCES) - ok, "models": len(book),
             "updated_at": now, "vendors": vendor_rows, "book": book,
@@ -596,22 +707,41 @@ def load_session_meta(db_path: Path) -> tuple[dict, str | None]:
     db_path = db_path.expanduser().resolve()
     if not db_path.exists():
         return meta, "未找到 workbuddy.db，会话标题改用 jsonl 内的 ai-title 记录"
+    con = None
     try:
         con = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3)
-        for row in con.execute(
-            "select id,title,custom_title,model,status,created_at,updated_at from sessions"
-        ):
-            sid, title, custom, model, status, created, updated = row
+        # 旧库/精简库（如 demo-data、旧版本升级前）没有 user_id 列：退回旧查询，会话归入「未归属账号」
+        try:
+            cur = con.execute(
+                "select id,title,custom_title,model,status,created_at,updated_at,user_id"
+                " from sessions"
+            )
+            has_account = True
+        except sqlite3.OperationalError:
+            cur = con.execute(
+                "select id,title,custom_title,model,status,created_at,updated_at from sessions"
+            )
+            has_account = False
+        for row in cur:
+            sid, title, custom, model, status, created, updated = row[:7]
+            uid = row[7] if has_account else ""
             meta[sid] = {
                 "title": custom or title or "",
                 "model": model or "",
                 "status": status or "",
                 "created": created,
                 "updated": updated,
+                "account": _plain_label(uid),
             }
-        con.close()
     except Exception as exc:
         note = f"读取 workbuddy.db 失败（{type(exc).__name__}: {exc}），标题改用 jsonl"
+    finally:
+        # 异常路径也要关闭连接，否则 Windows 下 db 文件被占用且句柄泄漏
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
     return meta, note
 
 
@@ -622,83 +752,204 @@ def load_active_ids(active_dir: Path) -> set[str]:
             d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         except Exception:
             continue
-        if d.get("kind") == "interactive" and d.get("sessionId"):
-            ids.add(d["sessionId"])
+        # 坏文件可能是 null/数组/数字，或 sessionId 非字符串；不能因此拖垮整个启动。
+        if not isinstance(d, dict) or d.get("kind") != "interactive":
+            continue
+        sid = d.get("sessionId")
+        if isinstance(sid, str) and sid:
+            ids.add(sid)
     return ids
 
 
+# 可接受的毫秒时间戳范围（2000-01-01 ~ 2100-01-01，北京时间），防止畸形日志触发 fromtimestamp 崩溃
+MIN_TS_MS = 946684800000
+MAX_TS_MS = 4102444800000
+
+
+def valid_timestamp_ms(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if MIN_TS_MS <= value < MAX_TS_MS:
+        return value
+    return None
+
+
+def _sanitize_text(value: str) -> str:
+    """把孤立代理项等不能按 UTF-8 编码的字符替换掉，避免导出/界面编码崩溃。"""
+    if not isinstance(value, str):
+        return ""
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "replace").decode("utf-8")
+
+
+_DISPLAY_STRIP_RE = re.compile(r"[<>\x00-\x1f\x7f]")
+
+
+def _plain_label(value) -> str:
+    """账号标签会进入 QLabel/tooltip（富文本自动识别）：去掉尖括号与控制字符，避免被当 HTML 解析。"""
+    return _DISPLAY_STRIP_RE.sub("", _sanitize_text(str(value or ""))).strip()
+
+
+def _nonneg_int(value, maximum: int | None = None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if n < 0:
+        return None
+    if maximum is not None and n > maximum:
+        return None
+    return n
+
+
 def parse_record(d: dict):
-    """把一条 jsonl 记录规整为用量字典；无用量返回 None。"""
-    pd = d.get("providerData") or {}
+    """把一条 jsonl 记录规整为用量字典；无用量或字段畸形返回 None。"""
+    if not isinstance(d, dict):
+        return None
+    pd = d.get("providerData")
+    if not isinstance(pd, dict):
+        pd = {}
     ru = pd.get("rawUsage")
     model = pd.get("model") or ""
     rmid = str(pd.get("requestModelId") or "")
     mid = pd.get("messageId") or d.get("id")
+    if isinstance(mid, (dict, list, set)):
+        mid = None
     if isinstance(ru, dict) and "prompt_tokens" in ru:
-        p = int(ru.get("prompt_tokens") or 0)
-        h = int(ru.get("prompt_cache_hit_tokens") or 0)
-        m = int(ru.get("prompt_cache_miss_tokens") or 0)
+        p = _nonneg_int(ru.get("prompt_tokens"), MAX_TOKENS_PER_REQUEST)
+        if p is None:
+            return None
+        h = _nonneg_int(ru.get("prompt_cache_hit_tokens"))
+        h = 0 if h is None else min(h, p)
+        m = _nonneg_int(ru.get("prompt_cache_miss_tokens"))
+        m = 0 if m is None else min(m, p)
         if h + m != p:
-            details = ru.get("prompt_tokens_details") or {}
-            if details.get("cached_tokens") is not None:
-                h = int(details["cached_tokens"])
-                m = p - h
-            else:
-                m = p - h
-        o = int(ru.get("completion_tokens") or 0)
-        quota = ru.get("quota") or {}
-        model = model or (quota.get("model") if isinstance(quota, dict) else "") or ""
+            details = ru.get("prompt_tokens_details")
+            if isinstance(details, dict) and details.get("cached_tokens") is not None:
+                cached = _nonneg_int(details.get("cached_tokens"))
+                if cached is not None:
+                    h = min(cached, p)
+            m = p - h
+        raw_out = ru.get("completion_tokens")
+        if raw_out is None:
+            o = 0
+        else:
+            o = _nonneg_int(raw_out, MAX_TOKENS_PER_REQUEST)
+            if o is None:
+                return None
+        quota = ru.get("quota")
+        if not model and isinstance(quota, dict):
+            model = quota.get("model") or ""
         credit = ru.get("credit")
-        cw_raw = ru.get("prompt_cache_write_tokens") or ru.get("cache_creation_input_tokens") or 0
+        credit_val = None
+        if isinstance(credit, (int, float)) and not isinstance(credit, bool):
+            try:
+                cand = float(credit)
+            except (TypeError, ValueError, OverflowError):
+                cand = None
+            # 超上限按「缺 credit」处理：用量仍计入，只不信任这条积分值，避免合计溢出成 inf
+            if (cand is not None and math.isfinite(cand)
+                    and 0 <= cand <= MAX_CREDIT_PER_RECORD):
+                credit_val = cand
+        cw_raw = _nonneg_int(ru.get("prompt_cache_write_tokens"),
+                             MAX_TOKENS_PER_REQUEST) or 0
+        if not cw_raw:
+            cw_raw = _nonneg_int(ru.get("cache_creation_input_tokens"),
+                                 MAX_TOKENS_PER_REQUEST) or 0
         return {
             "prompt": p, "hit": h, "miss": m, "output": o,
-            "model": str(model),
+            "model": _sanitize_text(str(model)),
             "message_id": mid,
-            "credit": (float(credit) if isinstance(credit, (int, float))
-                       and not isinstance(credit, bool) else None),
+            "credit": credit_val,
             "request_model_id": rmid,
-            "cache_write": int(cw_raw),
+            "cache_write": cw_raw,
         }
-    msg = d.get("message") or {}
+    msg = d.get("message")
     u = msg.get("usage") if isinstance(msg, dict) else None
     if isinstance(u, dict) and "input_tokens" in u:
-        p = int(u.get("input_tokens") or 0)
-        h = int(u.get("cache_read_input_tokens") or 0)
-        o = int(u.get("output_tokens") or 0)
+        p = _nonneg_int(u.get("input_tokens"), MAX_TOKENS_PER_REQUEST)
+        if p is None:
+            return None
+        h = _nonneg_int(u.get("cache_read_input_tokens"))
+        h = min(0 if h is None else h, p)
+        raw_out = u.get("output_tokens")
+        if raw_out is None:
+            o = 0
+        else:
+            o = _nonneg_int(raw_out, MAX_TOKENS_PER_REQUEST)
+            if o is None:
+                return None
         return {
             "prompt": p, "hit": h, "miss": p - h, "output": o,
-            "model": str(model),
+            "model": _sanitize_text(str(model)),
             "message_id": mid,
             "credit": None,
             "request_model_id": rmid,
-            "cache_write": int(u.get("cache_creation_input_tokens") or 0),
+            "cache_write": _nonneg_int(u.get("cache_creation_input_tokens"),
+                                       MAX_TOKENS_PER_REQUEST) or 0,
         }
     return None
 
 
 def is_peak(ts_ms, holidays: set[str]) -> bool:
     """北京时间：工作日 9:00-12:00 / 14:00-18:00 为高峰；周末与指定节假日为闲时。"""
-    if not isinstance(ts_ms, int):
+    if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
         return False
-    dt = datetime.fromtimestamp(ts_ms / 1000, CN_TZ)
+    try:
+        dt = datetime.fromtimestamp(ts_ms / 1000, CN_TZ)
+    except (OSError, OverflowError, ValueError):
+        return False
     if dt.weekday() >= 5 or dt.date().isoformat() in holidays:
         return False
     return (9 <= dt.hour < 12) or (14 <= dt.hour < 18)
 
 
+_ISO_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def parse_iso_day(text: str) -> date:
+    """只认 YYYY-MM-DD：3.11+ 的 fromisoformat 还会接受 20261225、2026-W52-5，与帮助文案不符。
+
+    CLI 与 GUI 的 --since/--until/--holidays 都走这里，保证两个入口接受的日期格式一致。
+    """
+    if not isinstance(text, str) or not _ISO_DAY_RE.fullmatch(text):
+        raise ValueError(text)
+    return date.fromisoformat(text)
+
+
 def parse_date_bounds(since_text: str, until_text: str) -> tuple[date | None, date | None]:
     """解析 --since/--until；格式错误或起止颠倒时抛出带说明的 ValueError。"""
     try:
-        since = date.fromisoformat(since_text) if since_text else None
+        since = parse_iso_day(since_text) if since_text else None
     except ValueError:
         raise ValueError("--since 需为 YYYY-MM-DD 格式") from None
     try:
-        until = date.fromisoformat(until_text) if until_text else None
+        until = parse_iso_day(until_text) if until_text else None
     except ValueError:
         raise ValueError("--until 需为 YYYY-MM-DD 格式") from None
     if since and until and since > until:
         raise ValueError("--since 不能晚于 --until")
     return since, until
+
+
+def parse_holidays(text: str) -> set[str]:
+    """解析 --holidays；非法日期直接报错，避免静默失效导致峰谷价算错。"""
+    out: set[str] = set()
+    for raw in (text or "").split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            day = parse_iso_day(item)
+        except ValueError:
+            raise ValueError(f"--holidays 日期格式错误：{item}（需 YYYY-MM-DD）") from None
+        out.add(day.isoformat())
+    return out
 
 
 def fmt_credit(stat: dict) -> str:
@@ -738,13 +989,29 @@ def clip(s: str, width: int) -> str:
     return out
 
 
+MODE_USAGE_FIELDS = ("requests", "prompt", "hit", "miss", "output", "total",
+                     "peak", "offpeak", "credit", "credit_recs", "no_credit")
+SCOPED_USAGE_KEYS = tuple(f"{prefix}_{field}" for prefix in ("wb", "api")
+                          for field in MODE_USAGE_FIELDS)
+
+
+def scoped_usage_defaults() -> dict:
+    """金额口径切换所需的独立用量桶；与全量桶分开累计，避免自付调用污染积分。"""
+    # 只有 wb_credit/api_credit 是金额累计（float）；*_no_credit 等其余字段都是计数。
+    return {key: 0.0 if key in ("wb_credit", "api_credit") else 0
+            for key in SCOPED_USAGE_KEYS}
+
+
 def new_stat(sid: str) -> dict:
-    return {
+    st = {
         "sid": sid, "title": "", "status": "", "models": Counter(),
         "all_models": Counter(), "model_tokens": Counter(),
         "requests": 0, "all_requests": 0,
         "prompt": 0, "hit": 0, "miss": 0, "output": 0,
         "total": 0, "all_tokens": 0, "cost": 0.0,
+        # 全部调用口径（含未定价/本地）的用量留档；与已计费用量分开，供 GUI「全部调用」口径展示
+        "all_prompt": 0, "all_hit": 0, "all_miss": 0, "all_output": 0,
+        "all_peak": 0, "all_offpeak": 0,
         "cost_wb": 0.0, "cost_api": 0.0,
         "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
         "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
@@ -753,6 +1020,11 @@ def new_stat(sid: str) -> dict:
         "first_ts": None, "last_ts": None,
         "subagents": 0, "sub_requests": 0, "sub_tokens": 0, "sub_cost": 0.0,
     }
+    st.update(scoped_usage_defaults())
+    for prefix in ("wb", "api"):
+        st[f"{prefix}_models"] = Counter()
+        st[f"{prefix}_model_tokens"] = Counter()
+    return st
 
 
 SUMMARY_RE = re.compile(r'summary="([^"]+)"')
@@ -826,6 +1098,14 @@ class Snapshot:
     # 每日活动边界：日期 -> {first_ts, last_ts, requests, tokens}（全部记录，含未定价/本地），
     # 供「使用报告」计算单日使用跨度、最早/最晚请求、连续使用天数等时间维度统计
     day_bounds: dict = field(default_factory=dict)
+    # 账号视图：rows 带 account（sessions.user_id，空串=未归属），下面各项按账号投影后重建
+    account: str = ""
+    day_bounds_by_session: dict = field(default_factory=dict)
+    files_by_account: dict = field(default_factory=dict)
+    sub_files_by_account: dict = field(default_factory=dict)
+    read_errors_by_account: dict = field(default_factory=dict)
+    # 本次扫描读取失败（非文件不存在）的 sid：GUI 清理详情窗口时跳过，避免瞬时 IO 错误误关窗口
+    read_error_sids: set = field(default_factory=set)
 
 
 @dataclass
@@ -845,13 +1125,256 @@ class Context:
     endpoints: dict = field(default_factory=dict)
 
 
+# 账号投影：rows 的 account 来自 sessions.user_id；空串表示无账号标识（旧库/未归属）
+UNASSIGNED_ACCOUNT = "__unassigned__"
+
+_TOTAL_NUM_KEYS = ("requests", "prompt", "hit", "miss", "output", "total",
+                   "cost", "peak_requests", "offpeak_requests",
+                   "all_requests", "all_tokens", "all_prompt", "all_hit",
+                   "all_miss", "all_output", "all_peak", "all_offpeak",
+                   "subagents", "sub_requests", "sub_tokens", "sub_cost",
+                   "credit", "credit_records", "no_credit_records",
+                   "cost_wb", "cost_api", "tokens_wb", "tokens_api", "tokens_local")
+
+
+def _merge_buckets(dst: dict, src: dict) -> None:
+    """把桶 src 逐字段累加进 dst：数值相加，嵌套计数（Counter 与 {键: [次数, tokens]}）按键合并。"""
+    for key, val in src.items():
+        if isinstance(val, dict):
+            slot = dst.get(key)
+            if not isinstance(slot, dict):
+                slot = dst[key] = {}
+            _merge_buckets(slot, val)
+        elif (isinstance(val, (list, tuple)) and len(val) == 2
+              and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val)):
+            cur = dst.get(key)
+            if isinstance(cur, list) and len(cur) == 2:
+                cur[0] += val[0]
+                cur[1] += val[1]
+            else:
+                dst[key] = [val[0], val[1]]
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            cur = dst.get(key)
+            dst[key] = (cur + val if isinstance(cur, (int, float))
+                        and not isinstance(cur, bool) else val)
+
+
+def _sum_days(per_sid_days: dict) -> dict:
+    out: dict = {}
+    for days in (per_sid_days or {}).values():
+        for day, bucket in (days or {}).items():
+            _merge_buckets(out.setdefault(day, {}), bucket)
+    return out
+
+
+def _sum_day_hours(per_sid_days: dict) -> dict:
+    out: dict = {}
+    for days in (per_sid_days or {}).values():
+        for day, hours in (days or {}).items():
+            slot = out.setdefault(day, {})
+            for hour, bucket in (hours or {}).items():
+                _merge_buckets(slot.setdefault(hour, {}), bucket)
+    return out
+
+
+def _accumulate_total(total: dict, row: dict) -> None:
+    for k in _TOTAL_NUM_KEYS:
+        total[k] += row.get(k, 0)
+    for k in SCOPED_USAGE_KEYS:
+        total[k] += row.get(k, 0)
+    for prefix in ("wb", "api"):
+        total[f"{prefix}_models"].update(row.get(f"{prefix}_models") or {})
+        total[f"{prefix}_model_tokens"].update(row.get(f"{prefix}_model_tokens") or {})
+    for k in ("models", "all_models", "model_tokens", "unpriced", "estimated"):
+        total[k].update(row.get(k) or {})
+
+
+def _clone_tree(obj):
+    """深拷贝桶/行结构（保留 Counter 类型）；投影结果不得与全账号快照共享可变对象。"""
+    if isinstance(obj, Counter):
+        return Counter({k: _clone_tree(v) for k, v in obj.items()})
+    if isinstance(obj, dict):
+        return {k: _clone_tree(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clone_tree(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_clone_tree(v) for v in obj)
+    return obj
+
+
+def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
+    """按账号投影快照：只保留该账号的会话及其日/时/模型/子 agent 汇总。
+
+    空串或 "*" 表示全部账号，直接返回原快照（同一对象）。投影结果深拷贝自全账号快照，
+    界面各窗口的局部修改不会反向污染 full_snap，保证切换账号后数据同源一致。
+    """
+    account = str(account or "").strip()
+    if snap is None or account in ("", "*"):
+        return snap
+    target = "" if account == UNASSIGNED_ACCOUNT else account
+    rows = [_clone_tree(r) for r in snap.rows if str(r.get("account") or "") == target]
+    sids = {r["sid"] for r in rows}
+
+    def only_sids(mapping):
+        return {sid: _clone_tree(v) for sid, v in (mapping or {}).items() if sid in sids}
+
+    daily_by_session = only_sids(snap.daily_by_session)
+    all_daily_by_session = only_sids(snap.all_daily_by_session)
+    hourly_by_session_day = only_sids(snap.hourly_by_session_day)
+    all_hourly_by_session_day = only_sids(snap.all_hourly_by_session_day)
+    sub_daily = only_sids(snap.sub_daily)
+    subagents = only_sids(snap.subagents)
+    model_daily_by_session = {}
+    for model, per in (snap.model_daily_by_session or {}).items():
+        narrowed = only_sids(per)
+        if narrowed:
+            model_daily_by_session[model] = narrowed
+    model_hourly_by_session_day = {}
+    for model, per in (snap.model_hourly_by_session_day or {}).items():
+        narrowed = only_sids(per)
+        if narrowed:
+            model_hourly_by_session_day[model] = narrowed
+    sub_model_daily = {}
+    for model, per in (snap.sub_model_daily or {}).items():
+        narrowed = only_sids(per)
+        if narrowed:
+            sub_model_daily[model] = narrowed
+
+    daily_total = _sum_days(daily_by_session)
+    hourly_total_by_day = _sum_day_hours(hourly_by_session_day)
+    model_daily_total = {}
+    for model, per in model_daily_by_session.items():
+        days = _sum_days(per)
+        if days:
+            model_daily_total[model] = days
+    model_hourly_by_day = {}
+    for model, per in model_hourly_by_session_day.items():
+        hours = _sum_day_hours(per)
+        if hours:
+            model_hourly_by_day[model] = hours
+
+    day_bounds: dict = {}
+    bounds_by_sid = getattr(snap, "day_bounds_by_session", None) or {}
+    for sid in sids:
+        for day, b in (bounds_by_sid.get(sid) or {}).items():
+            db = day_bounds.get(day)
+            fts, lts = b.get("first_ts"), b.get("last_ts")
+            if db is None:
+                day_bounds[day] = {
+                    "first_ts": fts, "last_ts": lts,
+                    "requests": int(b.get("requests") or 0),
+                    "tokens": int(b.get("tokens") or 0),
+                }
+            else:
+                if isinstance(fts, int) and (
+                        not isinstance(db["first_ts"], int) or fts < db["first_ts"]):
+                    db["first_ts"] = fts
+                if isinstance(lts, int) and (
+                        not isinstance(db["last_ts"], int) or lts > db["last_ts"]):
+                    db["last_ts"] = lts
+                db["requests"] += int(b.get("requests") or 0)
+                db["tokens"] += int(b.get("tokens") or 0)
+
+    total = new_stat("TOTAL")
+    for row in rows:
+        _accumulate_total(total, row)
+    hit_rate = 100 * total["hit"] / total["prompt"] if total["prompt"] else 0.0
+    today = snap.today
+    hourly_total = hourly_total_by_day.get(today, {})
+    hourly_by_session = {sid: days[today]
+                         for sid, days in hourly_by_session_day.items() if today in days}
+    all_hourly_by_session = {sid: days[today]
+                             for sid, days in all_hourly_by_session_day.items()
+                             if today in days}
+    files = int((snap.files_by_account or {}).get(target, len(rows)))
+    sub_files = int((snap.sub_files_by_account or {}).get(target, 0))
+    read_errors = int((snap.read_errors_by_account or {}).get(target, 0))
+    usage_records = sum(int(r.get("all_requests") or 0) for r in rows)
+    return Snapshot(
+        rows=rows, total=total, excluded=only_sids(snap.excluded),
+        files=files, usage_records=usage_records, read_errors=read_errors,
+        elapsed=snap.elapsed, scanned_at=snap.scanned_at, hit_rate=hit_rate,
+        daily_total=daily_total, daily_by_session=daily_by_session,
+        today=today, hourly_total=hourly_total, hourly_by_session=hourly_by_session,
+        hourly_total_by_day=hourly_total_by_day,
+        hourly_by_session_day=hourly_by_session_day,
+        subagents=subagents, sub_daily=sub_daily, sub_files=sub_files,
+        all_daily_by_session=all_daily_by_session,
+        all_hourly_by_session=all_hourly_by_session,
+        all_hourly_by_session_day=all_hourly_by_session_day,
+        model_daily_total=model_daily_total,
+        model_daily_by_session=model_daily_by_session,
+        model_hourly_by_day=model_hourly_by_day,
+        model_hourly_by_session_day=model_hourly_by_session_day,
+        sub_model_daily=sub_model_daily, day_bounds=day_bounds,
+        account=account,
+        day_bounds_by_session={sid: _clone_tree(bounds_by_sid[sid])
+                               for sid in sids if sid in bounds_by_sid},
+        files_by_account={target: files},
+        sub_files_by_account={target: sub_files},
+        read_errors_by_account={target: read_errors},
+        read_error_sids=set(snap.read_error_sids or ()),
+    )
+
+
+def load_account_labels(root: Path) -> dict[str, dict]:
+    """读取本地账号快照（storage/skeleton/account-snapshot.json）中当前登录账号的展示信息。"""
+    path = Path(root) / "storage" / "skeleton" / "account-snapshot.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    primary = data.get("primary") if isinstance(data, dict) else None
+    if not isinstance(primary, dict):
+        return {}
+    uid = primary.get("uid")
+    if not isinstance(uid, str) or not uid:
+        return {}
+    info: dict = {}
+    nickname = _plain_label(primary.get("nickname"))
+    if nickname:
+        info["nickname"] = nickname
+    edition = _plain_label(primary.get("editionType"))
+    if edition:
+        info["edition"] = edition
+    info["is_pro"] = bool(primary.get("isPro"))
+    return {_plain_label(uid): info}
+
+
+def resolve_account_arg(meta: dict, raw: str) -> tuple[str, str | None]:
+    """把 --account 解析为 (账号标识, 错误信息)；空/all/* 表示全部账号。"""
+    raw = str(raw or "").strip()
+    if raw in ("", "*", "all", "ALL", "All"):
+        return "", None
+    ids = sorted({str(v.get("account") or "") for v in (meta or {}).values()} - {""})
+    if raw == UNASSIGNED_ACCOUNT:
+        return UNASSIGNED_ACCOUNT, None
+    if raw in ids:
+        return raw, None
+    hits = [uid for uid in ids if uid.startswith(raw)]
+    if len(hits) == 1:
+        return hits[0], None
+    if len(hits) > 1:
+        return "", f"--account 前缀不唯一：{raw}（匹配 {len(hits)} 个账号）"
+    return "", f"未找到账号：{raw}（本地有账号标识的账号 {len(ids)} 个；--account all 查看全部）"
+
+
 def new_daily() -> dict:
-    """按日期/小时聚合的桶。cost=全部已定价调用；cost_wb=平台；cost_api=自付 API。"""
-    return {"requests": 0, "prompt": 0, "hit": 0, "miss": 0, "output": 0,
-            "total": 0, "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
-            "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
-            "peak": 0, "offpeak": 0,
-            "credit": 0.0, "credit_recs": 0, "no_credit": 0}
+    """按日期/小时聚合的桶。cost=全部已定价调用；cost_wb=平台；cost_api=自付 API。
+
+    requests/prompt/.../peak/offpeak 只含已计价记录（费用同源）；all_* 含全部记录（含未定价/本地），
+    供「全部调用」口径如实统计请求数、Token 与命中率。
+    """
+    bucket = {"requests": 0, "prompt": 0, "hit": 0, "miss": 0, "output": 0,
+              "total": 0, "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
+              "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
+              "peak": 0, "offpeak": 0,
+              "credit": 0.0, "credit_recs": 0, "no_credit": 0,
+              "all_requests": 0, "all_tokens": 0,
+              "all_prompt": 0, "all_hit": 0, "all_miss": 0, "all_output": 0,
+              "all_peak": 0, "all_offpeak": 0}
+    bucket.update(scoped_usage_defaults())
+    return bucket
 
 
 def new_model_bucket() -> dict:
@@ -865,6 +1388,10 @@ def new_model_bucket() -> dict:
     bucket.update({"all_requests": 0, "all_tokens": 0, "estimated": 0,
                    "all_prompt": 0, "all_hit": 0, "all_miss": 0,
                    "all_output": 0, "all_peak": 0, "all_offpeak": 0})
+    # 模型明细映射只挂在模型桶上，普通日桶保持纯数值以便跨模型逐字段求和。
+    for prefix in ("wb", "api"):
+        bucket[f"{prefix}_models"] = Counter()
+        bucket[f"{prefix}_model_tokens"] = Counter()
     return bucket
 
 
@@ -880,23 +1407,34 @@ def credit_value_per_100(bucket: dict) -> float | None:
         if (not (math.isfinite(credit) and math.isfinite(cost_wb))
                 or credit <= 0 or cost_wb <= 0):
             return None
-        return cost_wb / credit * 100.0
-    except (TypeError, ValueError):
+        value = cost_wb / credit * 100.0
+    except (TypeError, ValueError, OverflowError):
         return None
+    # 次正规数等极小分母会让除法溢出成 inf，不能当成有效折算值
+    return value if math.isfinite(value) else None
 
 
 def new_sub_day() -> dict:
     """子 agent 的单日桶：同时保留计费口径与全部模型/积分留档。"""
-    return {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
-            "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
-            "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
-            "peak": 0, "offpeak": 0,
-            "credit": 0.0, "credit_recs": 0, "no_credit": 0,
-            "models": {}, "all_models": {}, "model_tokens": {}}
+    bucket = {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
+              "all_prompt": 0, "all_hit": 0, "all_miss": 0, "all_output": 0,
+              "all_peak": 0, "all_offpeak": 0,
+              "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
+              "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
+              "peak": 0, "offpeak": 0,
+              "credit": 0.0, "credit_recs": 0, "no_credit": 0,
+              "models": {}, "all_models": {}, "model_tokens": {}}
+    bucket.update(scoped_usage_defaults())
+    for prefix in ("wb", "api"):
+        bucket[f"{prefix}_models"] = {}
+        bucket[f"{prefix}_model_tokens"] = {}
+    return bucket
 
 
 def bucket_add(bucket: dict, rec: tuple, cost: float, peak: bool,
-               cost_wb: float | None = None, cost_api: float = 0.0) -> None:
+               cost_wb: float | None = None, cost_api: float = 0.0,
+               *, mode: str | None = None, credit=None,
+               model_raw: str | None = None) -> None:
     bucket["requests"] += 1
     bucket["prompt"] += rec[1]
     bucket["hit"] += rec[2]
@@ -910,6 +1448,57 @@ def bucket_add(bucket: dict, rec: tuple, cost: float, peak: bool,
         bucket["peak"] += 1
     else:
         bucket["offpeak"] += 1
+    prefix = {"platform": "wb", "self_api": "api"}.get(mode or "")
+    if prefix:
+        bucket[f"{prefix}_requests"] += 1
+        bucket[f"{prefix}_prompt"] += rec[1]
+        bucket[f"{prefix}_hit"] += rec[2]
+        bucket[f"{prefix}_miss"] += rec[3]
+        bucket[f"{prefix}_output"] += rec[4]
+        bucket[f"{prefix}_total"] += rec[1] + rec[4]
+        bucket[f"{prefix}_peak" if peak else f"{prefix}_offpeak"] += 1
+        if model_raw is not None:
+            counts = bucket.get(f"{prefix}_models")
+            toks = bucket.get(f"{prefix}_model_tokens")
+            if counts is not None:
+                counts[model_raw] += 1
+            if toks is not None:
+                toks[model_raw] += rec[1] + rec[4]
+        if prefix == "wb":
+            if credit is None:
+                bucket["wb_no_credit"] += 1
+            else:
+                bucket["wb_credit"] += credit
+                bucket["wb_credit_recs"] += 1
+
+
+def scoped_add(bucket: dict, rec: tuple, peak: bool, mode: str, credit,
+               model_raw: str) -> None:
+    """只累计平台/自付口径字段，供不计费的未定价模型补齐模型视图与子 agent 口径。"""
+    prefix = {"platform": "wb", "self_api": "api"}.get(mode)
+    if not prefix:
+        return
+    _, p_tok, hit, miss, out_tok, *_ = rec
+    tokens = p_tok + out_tok
+    bucket[f"{prefix}_requests"] += 1
+    bucket[f"{prefix}_prompt"] += p_tok
+    bucket[f"{prefix}_hit"] += hit
+    bucket[f"{prefix}_miss"] += miss
+    bucket[f"{prefix}_output"] += out_tok
+    bucket[f"{prefix}_total"] += tokens
+    bucket[f"{prefix}_peak" if peak else f"{prefix}_offpeak"] += 1
+    counts = bucket.get(f"{prefix}_models")
+    toks = bucket.get(f"{prefix}_model_tokens")
+    if counts is not None:
+        counts[model_raw] = counts.get(model_raw, 0) + 1
+    if toks is not None:
+        toks[model_raw] = toks.get(model_raw, 0) + tokens
+    if prefix == "wb":
+        if credit is None:
+            bucket["wb_no_credit"] += 1
+        else:
+            bucket["wb_credit"] += credit
+            bucket["wb_credit_recs"] += 1
 
 
 @dataclass
@@ -962,19 +1551,23 @@ def read_file_cached(path: Path, capture_label: bool = False) -> FileScan:
                 d = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(d, dict):
+                continue
             if capture_label and not label and d.get("role") == "user":
-                label = subagent_label(d)
+                label = _sanitize_text(subagent_label(d))
             if not title and d.get("type") == "ai-title":
                 t = d.get("content") or d.get("title") or ""
                 if isinstance(t, str) and t.strip():
-                    title = t.strip()
-            rec = parse_record(d)
+                    title = _sanitize_text(t.strip())
+            try:
+                rec = parse_record(d)
+            except Exception:
+                rec = None
             if rec is None:
                 continue
-            ts = d.get("timestamp")
+            ts = valid_timestamp_ms(d.get("timestamp"))
             records.append((rec["model"] or "unknown", rec["prompt"], rec["hit"],
-                            rec["miss"], rec["output"],
-                            ts if isinstance(ts, int) else None,
+                            rec["miss"], rec["output"], ts,
                             rec["message_id"], rec["credit"],
                             rec["request_model_id"], rec["cache_write"]))
     fs = FileScan(sig, records, title, label)
@@ -984,7 +1577,11 @@ def read_file_cached(path: Path, capture_label: bool = False) -> FileScan:
 
 
 def collect(ctx: Context) -> Snapshot:
-    """扫描全部会话（含子 agent）并返回一次快照；可反复调用。"""
+    """扫描全部会话（含子 agent）并返回全账号快照；可反复调用。
+
+    collect 始终返回全账号快照（不受 ctx.args.account 影响），账号视图由入口在采集后
+    调用 project_account_snapshot() 投影，便于 GUI 复用同一份全量快照即时切换账号。
+    """
     args = ctx.args
     started = time.perf_counter()
     stats: dict[str, dict] = {}
@@ -999,6 +1596,20 @@ def collect(ctx: Context) -> Snapshot:
     read_errors = 0
     usage_records = 0
     sub_files = sum(len(v) for v in sub_map.values())
+    # 按账号统计文件/子 agent/读取错误数，供投影快照状态栏如实显示（未归属账号键为 ""）
+    def _account_of(sid: str) -> str:
+        return str((ctx.meta.get(sid) or {}).get("account") or "")
+
+    files_by_account: dict[str, int] = {}
+    for _p in files:
+        _acct = _account_of(_p.stem)
+        files_by_account[_acct] = files_by_account.get(_acct, 0) + 1
+    sub_files_by_account: dict[str, int] = {}
+    for _sid, _subs in sub_map.items():
+        _acct = _account_of(_sid)
+        sub_files_by_account[_acct] = sub_files_by_account.get(_acct, 0) + len(_subs)
+    read_errors_by_account: dict[str, int] = {}
+    read_error_sids: set[str] = set()
     daily_total: dict[str, dict] = {}
     daily_by_session: dict[str, dict] = {}
     hourly_by_day: dict[str, dict[int, dict]] = {}
@@ -1012,6 +1623,7 @@ def collect(ctx: Context) -> Snapshot:
     model_hourly_by_session_day: dict[str, dict[str, dict[str, dict[int, dict]]]] = {}
     sub_model_daily: dict[str, dict[str, dict[str, dict]]] = {}
     day_bounds: dict[str, dict] = {}
+    day_bounds_by_session: dict[str, dict[str, dict]] = {}
     today = datetime.now(CN_TZ).date().isoformat()
     scanned: set[str] = set()
     # 一次 collect 内绑定同一份价表/端点，避免扫描中途 GUI 换价表造成半旧半新
@@ -1028,21 +1640,49 @@ def collect(ctx: Context) -> Snapshot:
             bucket = slots[hour] = factory()
         return bucket
 
-    def sub_add_all(sd: dict, model_raw: str, tokens: int, tok_key: str,
-                    credit) -> None:
+    def sub_add_all(sd: dict, model_raw: str, p_tok: int, hit: int, miss: int,
+                    out_tok: int, tokens: int, tok_key: str, credit,
+                    platform: bool, peak: bool) -> None:
         sd["all_requests"] += 1
         sd["all_tokens"] += tokens
+        sd["all_prompt"] += p_tok
+        sd["all_hit"] += hit
+        sd["all_miss"] += miss
+        sd["all_output"] += out_tok
+        sd["all_peak" if peak else "all_offpeak"] += 1
         sd["all_models"][model_raw] = sd["all_models"].get(model_raw, 0) + 1
         sd["model_tokens"][model_raw] = sd["model_tokens"].get(model_raw, 0) + tokens
         sd[tok_key] += tokens
         if credit is None:
-            sd["no_credit"] += 1
-        else:
+            if platform:
+                sd["no_credit"] += 1
+        elif platform:
             sd["credit"] += credit
             sd["credit_recs"] += 1
 
-    def sub_add_priced(sd: dict, model_raw: str, tokens: int, cost: float,
-                       cost_wb: float, cost_api: float, peak: bool) -> None:
+    def stat_add_scoped(st: dict, prefix: str, model_raw: str, p_tok: int,
+                        hit: int, miss: int, out_tok: int, tokens: int,
+                        peak: bool, credit) -> None:
+        st[f"{prefix}_requests"] += 1
+        st[f"{prefix}_prompt"] += p_tok
+        st[f"{prefix}_hit"] += hit
+        st[f"{prefix}_miss"] += miss
+        st[f"{prefix}_output"] += out_tok
+        st[f"{prefix}_total"] += tokens
+        st[f"{prefix}_peak" if peak else f"{prefix}_offpeak"] += 1
+        st[f"{prefix}_models"][model_raw] += 1
+        st[f"{prefix}_model_tokens"][model_raw] += tokens
+        if prefix == "wb":
+            if credit is None:
+                st["wb_no_credit"] += 1
+            else:
+                st["wb_credit"] += credit
+                st["wb_credit_recs"] += 1
+
+    def sub_add_priced(sd: dict, model_raw: str, p_tok: int, hit: int,
+                       miss: int, out_tok: int, tokens: int, cost: float,
+                       cost_wb: float, cost_api: float, peak: bool,
+                       mode: str, credit) -> None:
         sd["requests"] += 1
         sd["models"][model_raw] = sd["models"].get(model_raw, 0) + 1
         sd["total"] += tokens
@@ -1050,10 +1690,29 @@ def collect(ctx: Context) -> Snapshot:
         sd["cost_wb"] += cost_wb
         sd["cost_api"] += cost_api
         sd["peak" if peak else "offpeak"] += 1
+        prefix = {"platform": "wb", "self_api": "api"}.get(mode)
+        if prefix:
+            sd[f"{prefix}_requests"] += 1
+            sd[f"{prefix}_prompt"] += p_tok
+            sd[f"{prefix}_hit"] += hit
+            sd[f"{prefix}_miss"] += miss
+            sd[f"{prefix}_output"] += out_tok
+            sd[f"{prefix}_total"] += tokens
+            sd[f"{prefix}_peak" if peak else f"{prefix}_offpeak"] += 1
+            counts = sd[f"{prefix}_models"]
+            counts[model_raw] = counts.get(model_raw, 0) + 1
+            toks = sd[f"{prefix}_model_tokens"]
+            toks[model_raw] = toks.get(model_raw, 0) + tokens
+            if prefix == "wb":
+                if credit is None:
+                    sd["wb_no_credit"] += 1
+                else:
+                    sd["wb_credit"] += credit
+                    sd["wb_credit_recs"] += 1
 
     def model_add_all(bucket: dict, p_tok: int, hit: int, miss: int,
                       out_tok: int, tokens: int, tok_key: str, credit,
-                      peak: bool) -> None:
+                      peak: bool, platform: bool) -> None:
         bucket[tok_key] += tokens
         bucket["all_requests"] += 1
         bucket["all_tokens"] += tokens
@@ -1062,9 +1721,11 @@ def collect(ctx: Context) -> Snapshot:
         bucket["all_miss"] += miss
         bucket["all_output"] += out_tok
         bucket["all_peak" if peak else "all_offpeak"] += 1
+        # 通用 no_credit 与 credit 同为平台口径：自付/本地调用本就不产生平台积分，不算“缺失”。
         if credit is None:
-            bucket["no_credit"] += 1
-        else:
+            if platform:
+                bucket["no_credit"] += 1
+        elif platform:
             bucket["credit"] += credit
             bucket["credit_recs"] += 1
 
@@ -1110,57 +1771,81 @@ def collect(ctx: Context) -> Snapshot:
             else:
                 peak = is_peak(ts, ctx.holidays)
             mb = msb = mbh = msh = None
+            platform = mode == "platform"
             if day:
                 slot = all_daily.setdefault(sid, {}).setdefault(
-                    day, {"requests": 0, "tokens": 0, "models": {},
+                    day, {"requests": 0, "tokens": 0, "prompt": 0, "hit": 0,
+                          "miss": 0, "output": 0, "models": {},
                           "credit": 0.0, "credit_recs": 0, "no_credit": 0})
                 slot["requests"] += 1
                 slot["tokens"] += tokens
+                slot["prompt"] += p_tok
+                slot["hit"] += hit
+                slot["miss"] += miss
+                slot["output"] += out_tok
                 if credit is None:
-                    slot["no_credit"] += 1
-                else:
+                    if platform:
+                        slot["no_credit"] += 1
+                elif platform:
                     slot["credit"] += credit
                     slot["credit_recs"] += 1
                 mv = slot["models"].setdefault(model_raw, [0, 0])
                 mv[0] += 1
                 mv[1] += tokens
-                # 全局日/小时桶：积分含所有模型（平台实际扣减），与计费列口径不同
+                # 全局/会话日与小时桶统一累计三口径 tokens 与平台积分（自付/本地残留 credit 不计入）
                 gb = daily_total.setdefault(day, new_daily())
-                gb[tok_key] += tokens
-                if credit is None:
-                    gb["no_credit"] += 1
-                else:
-                    gb["credit"] += credit
-                    gb["credit_recs"] += 1
+                daily_bucket_list = [gb,
+                                     daily_by_session.setdefault(sid, {})
+                                     .setdefault(day, new_daily())]
                 if hour is not None:
                     hdays = all_hourly_by_session_day.setdefault(sid, {})
                     hslot = hour_slot(hdays, day, hour, lambda: {
-                        "requests": 0, "tokens": 0, "models": {},
+                        "requests": 0, "tokens": 0, "prompt": 0, "hit": 0,
+                        "miss": 0, "output": 0, "models": {},
                         "credit": 0.0, "credit_recs": 0, "no_credit": 0})
                     hslot["requests"] += 1
                     hslot["tokens"] += tokens
+                    hslot["prompt"] += p_tok
+                    hslot["hit"] += hit
+                    hslot["miss"] += miss
+                    hslot["output"] += out_tok
                     if credit is None:
-                        hslot["no_credit"] += 1
-                    else:
+                        if platform:
+                            hslot["no_credit"] += 1
+                    elif platform:
                         hslot["credit"] += credit
                         hslot["credit_recs"] += 1
                     hm = hslot["models"].setdefault(model_raw, [0, 0])
                     hm[0] += 1
                     hm[1] += tokens
-                    hb = hour_slot(hourly_by_day, day, hour, new_daily)
-                    hb[tok_key] += tokens
+                    daily_bucket_list.append(
+                        hour_slot(hourly_by_day, day, hour, new_daily))
+                    daily_bucket_list.append(hour_slot(
+                        hourly_by_session_day.setdefault(sid, {}), day, hour, new_daily))
+                for bkt in daily_bucket_list:
+                    bkt[tok_key] += tokens
+                    bkt["all_requests"] += 1
+                    bkt["all_tokens"] += tokens
+                    bkt["all_prompt"] += p_tok
+                    bkt["all_hit"] += hit
+                    bkt["all_miss"] += miss
+                    bkt["all_output"] += out_tok
+                    bkt["all_peak" if peak else "all_offpeak"] += 1
                     if credit is None:
-                        hb["no_credit"] += 1
-                    else:
-                        hb["credit"] += credit
-                        hb["credit_recs"] += 1
+                        if platform:
+                            bkt["no_credit"] += 1
+                    elif platform:
+                        bkt["credit"] += credit
+                        bkt["credit_recs"] += 1
                 # 单模型留档：日 / 会话×日 / 小时 / 会话×小时（含全部记录，含未定价与本地部署）
                 mb = model_daily.setdefault(canonical, {}).setdefault(
                     day, new_model_bucket())
                 msb = (model_daily_by_session.setdefault(canonical, {})
                        .setdefault(sid, {}).setdefault(day, new_model_bucket()))
-                model_add_all(mb, p_tok, hit, miss, out_tok, tokens, tok_key, credit, peak)
-                model_add_all(msb, p_tok, hit, miss, out_tok, tokens, tok_key, credit, peak)
+                model_add_all(mb, p_tok, hit, miss, out_tok, tokens, tok_key, credit,
+                              peak, platform)
+                model_add_all(msb, p_tok, hit, miss, out_tok, tokens, tok_key, credit,
+                              peak, platform)
                 if hour is not None:
                     mbh = hour_slot(model_hourly_by_day.setdefault(canonical, {}),
                                     day, hour, new_model_bucket)
@@ -1168,9 +1853,9 @@ def collect(ctx: Context) -> Snapshot:
                         canonical, {}).setdefault(sid, {}),
                         day, hour, new_model_bucket)
                     model_add_all(mbh, p_tok, hit, miss, out_tok, tokens, tok_key,
-                                  credit, peak)
+                                  credit, peak, platform)
                     model_add_all(msh, p_tok, hit, miss, out_tok, tokens, tok_key,
-                                  credit, peak)
+                                  credit, peak, platform)
                 # 每日活动边界（含未定价/本地）：首末时间戳、请求数与 tokens
                 db = day_bounds.get(day)
                 if db is None:
@@ -1183,23 +1868,43 @@ def collect(ctx: Context) -> Snapshot:
                         db["last_ts"] = ts
                 db["requests"] += 1
                 db["tokens"] += tokens
+                # 会话级活动边界：账号投影时按 sid 重算当日边界，口径与全局 day_bounds 相同
+                sdb = day_bounds_by_session.setdefault(sid, {}).get(day)
+                if sdb is None:
+                    sdb = day_bounds_by_session[sid][day] = {
+                        "first_ts": ts, "last_ts": ts, "requests": 0, "tokens": 0}
+                if ts is not None:
+                    if ts < sdb["first_ts"]:
+                        sdb["first_ts"] = ts
+                    if ts > sdb["last_ts"]:
+                        sdb["last_ts"] = ts
+                sdb["requests"] += 1
+                sdb["tokens"] += tokens
             sd = None
             msd = None
             if sub_days is not None and day:
                 sd = sub_days.setdefault(day, new_sub_day())
-                sub_add_all(sd, model_raw, tokens, tok_key, credit)
+                sub_add_all(sd, model_raw, p_tok, hit, miss, out_tok, tokens,
+                            tok_key, credit, platform, peak)
                 if m_sub is not None:
                     msd = m_sub.setdefault(canonical, {}).setdefault(day, new_sub_day())
-                    sub_add_all(msd, model_raw, tokens, tok_key, credit)
+                    sub_add_all(msd, model_raw, p_tok, hit, miss, out_tok, tokens,
+                                tok_key, credit, platform, peak)
             for st in targets:
                 st["all_requests"] += 1
                 st["all_tokens"] += tokens
+                st["all_prompt"] += p_tok
+                st["all_hit"] += hit
+                st["all_miss"] += miss
+                st["all_output"] += out_tok
+                st["all_peak" if peak else "all_offpeak"] += 1
                 st["all_models"][model_raw] += 1
                 st["model_tokens"][model_raw] += tokens
                 st[tok_key] += tokens
                 if credit is None:
-                    st["no_credit_records"] += 1
-                else:
+                    if platform:
+                        st["no_credit_records"] += 1
+                elif platform:
                     st["credit"] += credit
                     st["credit_records"] += 1
 
@@ -1213,8 +1918,12 @@ def collect(ctx: Context) -> Snapshot:
                     bucket = excluded.setdefault(sid, {}).setdefault(model_raw, Counter())
                     bucket["requests"] += 1
                     bucket["tokens"] += tokens
+                    prefix = {"platform": "wb", "self_api": "api"}.get(mode)
                     for st in targets:
                         st["unpriced"][model_raw] += 1
+                        if prefix:
+                            stat_add_scoped(st, prefix, model_raw, p_tok, hit,
+                                            miss, out_tok, tokens, peak, credit)
                         if model_filter:
                             # 单模型视图/导出（--model-filter）：用量按全部记录统计，费用不折算，
                             # 与界面模型视图的显示口径一致（requests/total 含未定价用量）
@@ -1231,20 +1940,40 @@ def collect(ctx: Context) -> Snapshot:
                                                   else min(st["first_ts"], ts))
                                 st["last_ts"] = (ts if st["last_ts"] is None
                                                  else max(st["last_ts"], ts))
-                    if model_filter and day:
-                        # 过滤导出时 daily/hourly 也按显示口径补齐流量（费用 0），
-                        # 保证 JSON 的 total / sessions / daily / hourly_by_day 聚合层一致
-                        zrec = (model_raw, p_tok, hit, miss, out_tok, ts, mid)
-                        bucket_add(daily_total.setdefault(day, new_daily()), zrec, 0.0,
-                                   peak, 0.0, 0.0)
-                        bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
-                            day, new_daily()), zrec, 0.0, peak, 0.0, 0.0)
+                    # 未定价记录不计价，但仍属于真实平台/自付调用：口径字段始终补齐，
+                    # 模型视图切平台/自付或每百积分切换模型时才有完整分子分母。
+                    zrec = (model_raw, p_tok, hit, miss, out_tok, ts, mid)
+                    if day and prefix:
+                        daily_buckets = [
+                            daily_total.setdefault(day, new_daily()),
+                            daily_by_session.setdefault(sid, {}).setdefault(
+                                day, new_daily()),
+                        ]
                         if hour is not None:
-                            bucket_add(hour_slot(hourly_by_day, day, hour, new_daily),
-                                       zrec, 0.0, peak, 0.0, 0.0)
-                            bucket_add(hour_slot(hourly_by_session_day.setdefault(sid, {}),
-                                                 day, hour, new_daily),
-                                       zrec, 0.0, peak, 0.0, 0.0)
+                            daily_buckets.extend([
+                                hour_slot(hourly_by_day, day, hour, new_daily),
+                                hour_slot(hourly_by_session_day.setdefault(sid, {}),
+                                          day, hour, new_daily),
+                            ])
+                        for bkt in daily_buckets:
+                            if model_filter:
+                                # 过滤导出按显示口径补齐通用流量（费用 0），保证聚合层一致。
+                                bucket_add(bkt, zrec, 0.0, peak, 0.0, 0.0, mode=mode,
+                                           credit=credit, model_raw=model_raw)
+                            else:
+                                scoped_add(bkt, zrec, peak, mode, credit, model_raw)
+                    for bkt in (mb, msb, mbh, msh):
+                        if bkt is None:
+                            continue
+                        if model_filter:
+                            # 过滤导出按显示口径同时补齐单模型桶，保持“日桶可由模型桶求和还原”
+                            bucket_add(bkt, zrec, 0.0, peak, 0.0, 0.0, mode=mode,
+                                       credit=credit, model_raw=model_raw)
+                        else:
+                            scoped_add(bkt, zrec, peak, mode, credit, model_raw)
+                    for bkt in (sd, msd):
+                        if bkt is not None:
+                            scoped_add(bkt, zrec, peak, mode, credit, model_raw)
                     continue
             cost = 0.0
             if mode != "local" and entry is not None:
@@ -1253,7 +1982,9 @@ def collect(ctx: Context) -> Snapshot:
                         + out_tok / 1e6 * rate["out"])
                 cw = entry.get("cache_write")
                 if cw and cache_write:
-                    cost += cache_write / 1e6 * float(cw.get("5m") or cw.get("1h") or 0.0)
+                    price_5m = cw.get("5m")
+                    cw_price = price_5m if price_5m is not None else cw.get("1h")
+                    cost += cache_write / 1e6 * float(cw_price or 0.0)
             cost_wb = cost if mode == "platform" else 0.0
             cost_api = cost if mode == "self_api" else 0.0
             rec = (model_raw, p_tok, hit, miss, out_tok, ts, mid)
@@ -1271,51 +2002,69 @@ def collect(ctx: Context) -> Snapshot:
                 if estimated:
                     st["estimated"][model_raw] += 1
                 st["peak_requests" if peak else "offpeak_requests"] += 1
+                prefix = {"platform": "wb", "self_api": "api"}.get(mode)
+                if prefix:
+                    stat_add_scoped(st, prefix, model_raw, p_tok, hit, miss,
+                                    out_tok, tokens, peak, credit)
                 if ts is not None:
                     st["first_ts"] = ts if st["first_ts"] is None else min(st["first_ts"], ts)
                     st["last_ts"] = ts if st["last_ts"] is None else max(st["last_ts"], ts)
             if sd is not None:
-                sub_add_priced(sd, model_raw, tokens, cost, cost_wb, cost_api, peak)
+                sub_add_priced(sd, model_raw, p_tok, hit, miss, out_tok, tokens,
+                               cost, cost_wb, cost_api, peak, mode, credit)
             if msd is not None:
-                sub_add_priced(msd, model_raw, tokens, cost, cost_wb, cost_api, peak)
+                sub_add_priced(msd, model_raw, p_tok, hit, miss, out_tok, tokens,
+                               cost, cost_wb, cost_api, peak, mode, credit)
             if day:
                 bucket_add(daily_total.setdefault(day, new_daily()), rec, cost, peak,
-                           cost_wb, cost_api)
+                           cost_wb, cost_api, mode=mode, credit=credit,
+                           model_raw=model_raw)
                 bucket_add(daily_by_session.setdefault(sid, {}).setdefault(
-                    day, new_daily()), rec, cost, peak, cost_wb, cost_api)
+                    day, new_daily()), rec, cost, peak, cost_wb, cost_api,
+                    mode=mode, credit=credit, model_raw=model_raw)
                 # 单模型桶与全量桶同一 rec/成本口径，求和后应逐字段相等
                 for bkt in (mb, msb, mbh, msh):
                     if bkt is None:
                         continue
-                    bucket_add(bkt, rec, cost, peak, cost_wb, cost_api)
+                    bucket_add(bkt, rec, cost, peak, cost_wb, cost_api,
+                               mode=mode, credit=credit, model_raw=model_raw)
                     if estimated:
                         bkt["estimated"] += 1
                 if hour is not None:
                     bucket_add(hour_slot(hourly_by_day, day, hour, new_daily),
-                               rec, cost, peak, cost_wb, cost_api)
+                               rec, cost, peak, cost_wb, cost_api,
+                               mode=mode, credit=credit, model_raw=model_raw)
                     bucket_add(hour_slot(hourly_by_session_day.setdefault(sid, {}),
                                          day, hour, new_daily), rec, cost, peak,
-                               cost_wb, cost_api)
+                               cost_wb, cost_api, mode=mode, credit=credit,
+                               model_raw=model_raw)
 
     for path in files:
         sid = path.stem
         if sid in ctx.excluded_active:
             continue
-        title = ctx.meta.get(sid, {}).get("title", "") or path.parent.name
-        if args.title and ctx.meta.get(sid, {}).get("title") and args.title not in title:
-            continue
-        st = new_stat(sid)
-        st["title"] = title
-        st["status"] = ctx.meta.get(sid, {}).get("status", "")
-        seen: set[str] = set()
-
         fs = read_file_cached(path)
         if fs.sig[0] in ("missing", "error"):
             read_errors += 1
+            acct = _account_of(sid)
+            read_errors_by_account[acct] = read_errors_by_account.get(acct, 0) + 1
+            if fs.sig[0] == "error":
+                # 文件存在但本轮读取失败（瞬时 IO/类型异常）：保留 sid 供 GUI 不误关详情窗口
+                read_error_sids.add(sid)
             continue
-        if fs.title and (not st["title"] or st["title"] == path.parent.name):
-            st["title"] = fs.title
         scanned.add(_file_cache_key(path))
+        db_meta = ctx.meta.get(sid, {})
+        title = _sanitize_text(str(db_meta.get("title") or "")) or path.parent.name
+        if fs.title and (not title or title == path.parent.name):
+            title = fs.title
+        # 先确定最终标题再聚合，避免 --title 过滤前就把排除会话写入日/时/模型桶
+        if args.title and args.title not in title:
+            continue
+        st = new_stat(sid)
+        st["title"] = title
+        st["status"] = str(db_meta.get("status") or "")
+        st["account"] = str(db_meta.get("account") or "")
+        seen: set[str] = set()
         apply(fs.records, [st], sid, seen)
 
         # 该会话自己拉起的子 agent（团队成员）
@@ -1324,6 +2073,8 @@ def collect(ctx: Context) -> Snapshot:
             sf = read_file_cached(sp, capture_label=True)
             if sf.sig[0] in ("missing", "error"):
                 read_errors += 1
+                read_errors_by_account[st["account"]] = read_errors_by_account.get(
+                    st["account"], 0) + 1
                 continue
             scanned.add(_file_cache_key(sp, True))
             sub = new_stat(sp.stem)
@@ -1364,18 +2115,7 @@ def collect(ctx: Context) -> Snapshot:
     rows = sorted(stats.values(), key=lambda s: s["cost"], reverse=True)
     total = new_stat("TOTAL")
     for s in rows:
-        for k in ("requests", "prompt", "hit", "miss", "output", "total",
-                  "cost", "peak_requests", "offpeak_requests",
-                  "all_requests", "all_tokens", "subagents", "sub_requests",
-                  "sub_tokens", "sub_cost", "credit", "credit_records",
-                  "no_credit_records", "cost_wb", "cost_api",
-                  "tokens_wb", "tokens_api", "tokens_local"):
-            total[k] += s[k]
-        total["models"].update(s["models"])
-        total["all_models"].update(s["all_models"])
-        total["model_tokens"].update(s["model_tokens"])
-        total["unpriced"].update(s["unpriced"])
-        total["estimated"].update(s["estimated"])
+        _accumulate_total(total, s)
     hit_rate = 100 * total["hit"] / total["prompt"] if total["prompt"] else 0.0
     # 兼容字段：当日视图直接引用按日留档里的今天，不再单独维护一份
     today_hourly = hourly_by_day.get(today, {})
@@ -1399,6 +2139,11 @@ def collect(ctx: Context) -> Snapshot:
         model_hourly_by_session_day=model_hourly_by_session_day,
         sub_model_daily=sub_model_daily,
         day_bounds=day_bounds,
+        day_bounds_by_session=day_bounds_by_session,
+        files_by_account=files_by_account,
+        sub_files_by_account=sub_files_by_account,
+        read_errors_by_account=read_errors_by_account,
+        read_error_sids=read_error_sids,
     )
 
 
@@ -1446,6 +2191,10 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
     model_filter = canonical_model(str(getattr(args, "model_filter", "") or ""))
     if model_filter:
         lines.append(f" 模型视图 : {model_filter}（仅统计该模型，其余模型记录不计入）")
+    snap_account = str(getattr(snap, "account", "") or "")
+    if snap_account:
+        who = "未归属账号" if snap_account == UNASSIGNED_ACCOUNT else snap_account
+        lines.append(f" 账号过滤 : {who}（仅统计该账号的会话）")
     if ctx.since or ctx.until:
         span_from = ctx.since.isoformat() if ctx.since else "最早"
         span_to = ctx.until.isoformat() if ctx.until else "最新"
@@ -1538,7 +2287,7 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
             lines.append(" ! 标记的会话使用过价表未覆盖的模型，tokens 已统计、费用未计入")
         if any(s.get("estimated") for s in rows):
             lines.append(" + 标记的会话含未定价模型，已按 Flash 价估算（非真实成本）")
-        if any(s.get("no_credit_records") for s in rows):
+        if any(s.get("no_credit_records") and s.get("credit_records") for s in rows):
             lines.append(" * 积分列带星号的会话有记录缺少 credit 字段，这部分未计入积分合计")
     if snap.read_errors:
         lines.append(f" 警告     : {snap.read_errors} 个文件无法读取")
@@ -1561,7 +2310,9 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
                 f"{'+' if delta['cost'] >= 0 else ''}{delta['cost']:.4f} 元"
             )
             for title, d_tokens, d_cost in delta["changed"]:
-                lines.append(f"    · {clip(title, 30)}  +{d_tokens:,} tokens  +{d_cost:.4f} 元")
+                cost_sign = "+" if d_cost >= 0 else ""
+                lines.append(f"    · {clip(title, 30)}  +{d_tokens:,} tokens  "
+                             f"{cost_sign}{d_cost:.4f} 元")
             if not delta["changed"]:
                 lines.append("    · 无变化")
         if watch.get("exports"):
@@ -1570,10 +2321,19 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
     return "\n".join(lines) + "\n"
 
 
+def _csv_text(value) -> str:
+    """防止日志里的会话标题/模型名被表格软件当作公式执行（CSV injection）。"""
+    s = str(value or "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]:
     args = ctx.args
     msgs: list[str] = []
     rows, total = snap.rows, snap.total
+    snap_account = str(getattr(snap, "account", "") or "")
     if args.csv:
         try:
             with open(args.csv, "w", encoding="utf-8-sig", newline="") as f:
@@ -1585,11 +2345,11 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
                             "sub_agents", "sub_requests", "sub_tokens", "sub_cost_cny",
                             "other_models", "credits", "credit_records",
                             "no_credit_records", "cost_api_cny", "tokens_api",
-                            "tokens_local"])
+                            "tokens_local", "account"])
                 for s in rows:
                     other = s.get("estimated") if args.all_models else s.get("unpriced")
-                    w.writerow([s["sid"], s["title"], s["status"],
-                                ",".join(m for m, _ in s["models"].most_common()),
+                    w.writerow([_csv_text(s["sid"]), _csv_text(s["title"]), _csv_text(s["status"]),
+                                _csv_text(",".join(m for m, _ in s["models"].most_common())),
                                 s["requests"], s["prompt"], s["hit"], s["miss"],
                                 s["output"], s["total"],
                                 f"{100 * s['hit'] / s['prompt']:.4f}" if s["prompt"] else "",
@@ -1597,13 +2357,13 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
                                 f"{s['cost']:.6f}", f"{s['cost_wb']:.6f}",
                                 s["subagents"], s["sub_requests"], s["sub_tokens"],
                                 f"{s['sub_cost']:.6f}",
-                                ";".join(f"{m}:{n}" for m, n in (other or {}).items()),
+                                _csv_text(";".join(f"{m}:{n}" for m, n in (other or {}).items())),
                                 f"{s['credit']:.4f}" if s["credit_records"] else "",
                                 s["credit_records"], s["no_credit_records"],
                                 f"{s['cost_api']:.6f}", s["tokens_api"],
-                                s["tokens_local"]])
+                                s["tokens_local"], _csv_text(s.get("account") or "")])
             msgs.append(f"CSV -> {Path(args.csv).resolve()}")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             msgs.append(f"[错误] CSV 导出失败: {exc}")
     if args.json:
         payload = {
@@ -1614,6 +2374,7 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
             "until": ctx.until.isoformat() if ctx.until else None,
             "model_filter": canonical_model(
                 str(getattr(args, "model_filter", "") or "")) or None,
+            "account": snap_account or None,
             "scanned_at": snap.scanned_at,
             "total": {**{k: v for k, v in total.items()
                          if k not in ("title", "models", "sid", "all_models", "model_tokens",
@@ -1658,7 +2419,7 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
             Path(args.json).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                                        encoding="utf-8")
             msgs.append(f"JSON -> {Path(args.json).resolve()}")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             msgs.append(f"[错误] JSON 导出失败: {exc}")
     if not quiet:
         for m in msgs:
@@ -1668,19 +2429,33 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
 
 def watch_loop(ctx: Context, interval: float, pause_on_exit: bool = False) -> int:
     """持续重扫、原地重绘，并显示相邻两次快照之间的增量。"""
+    account, account_error = resolve_account_arg(
+        ctx.meta, getattr(ctx.args, "account", ""))
+    if account_error:
+        print(f"[错误] {account_error}")
+        return 2
     vt = enable_vt_mode()
     prev: Snapshot | None = None
     round_no = 0
+    failed_exports = False
+    last_export_errors: list[str] | None = None
     exports = ", ".join(p for p in (ctx.args.csv, ctx.args.json) if p)
     try:
         while True:
-            snap = collect(ctx)
+            snap = project_account_snapshot(collect(ctx), account)
             delta = compute_delta(prev, snap) if prev else None
             round_no += 1
             report = build_report(ctx, snap, delta=delta,
                                   watch={"interval": interval, "round": round_no,
                                          "exports": exports})
-            export_files(ctx, snap, quiet=True)
+            msgs = export_files(ctx, snap, quiet=True)
+            bad = [m for m in msgs if m.startswith("[错误]")]
+            if bad:
+                failed_exports = True
+                if bad != last_export_errors:
+                    for m in bad:
+                        print(m, file=sys.stderr, flush=True)
+            last_export_errors = bad or None
             if vt:
                 sys.stdout.write("\033[H\033[J")
             else:
@@ -1691,7 +2466,11 @@ def watch_loop(ctx: Context, interval: float, pause_on_exit: bool = False) -> in
             if ctx.args.count and round_no >= ctx.args.count:
                 print(f"\n已完成 {round_no} 次重扫，退出实时模式。")
                 break
-            time.sleep(interval)
+            try:
+                _SLEEP(interval)
+            except (OverflowError, ValueError):
+                # time_t 装不下或间隔为 NaN/负数（直接调用 watch_loop 才会出现）时退化为默认节奏，不中断实时循环
+                _SLEEP(3.0)
     except KeyboardInterrupt:
         print("\n实时刷新已停止。")
     if pause_on_exit and not ctx.args.no_pause:
@@ -1699,7 +2478,7 @@ def watch_loop(ctx: Context, interval: float, pause_on_exit: bool = False) -> in
             input("按回车键退出...")
         except (EOFError, KeyboardInterrupt):
             pass
-    return 0
+    return 2 if failed_exports else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1722,6 +2501,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="未定价模型按 deepseek-flash 价估算（结果标注为估算）")
     ap.add_argument("--model-filter", default="",
                     help="只统计单个规范模型（如 deepseek-flash / glm-5.3-flash，别名自动归一）")
+    ap.add_argument("--account", default="",
+                    help="只统计指定账号的会话（user_id 全量或唯一前缀；all/*=全部账号，"
+                         "__unassigned__=未归属账号；默认全部）")
     ap.add_argument("--include-pro", action="store_true",
                     help="已废弃（保留兼容）：deepseek-v4-pro 现按官方价单独计价")
     ap.add_argument("--exclude-current", action="store_true",
@@ -1738,7 +2520,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="启动前手动联网拉取各模型厂商官方定价并更新本地价表")
     ap.add_argument("--top", type=int, default=20, help="表格显示前 N 个会话，0=全部（默认 20）")
     ap.add_argument("--watch", nargs="?", const=3.0, type=float, default=0.0, metavar="SEC",
-                    help="实时刷新的间隔秒数（默认 3 秒；不带 --once 时即默认模式）")
+                    help="实时刷新的间隔秒数（默认 3 秒，范围 0.1~86400；不带 --once 时即默认模式）")
     ap.add_argument("--once", action="store_true",
                     help="只扫描一次后退出；不加此参数则持续实时刷新")
     ap.add_argument("--count", type=int, default=0,
@@ -1762,27 +2544,47 @@ def main() -> int:
         print(f"[错误] 未找到会话目录: {root / 'projects'}")
         print("       请用 --root 指定 WorkBuddy 数据根目录（含 projects 子目录）。")
         return 2
-    if args.watch < 0 or args.count < 0:
-        print("[错误] --watch / --count 不能为负数")
+    if (not math.isfinite(args.watch) or args.watch < 0
+            or args.count < 0 or args.top < 0):
+        print("[错误] --watch / --count / --top 不能为负数或非有限值")
+        return 2
+    # 0 表示未指定（沿用默认 3 秒）；显式给出时限制范围，避免微秒级忙等或 time.sleep 溢出崩溃
+    if args.watch and not (MIN_WATCH_INTERVAL <= args.watch <= MAX_WATCH_INTERVAL):
+        print(f"[错误] --watch 需在 {MIN_WATCH_INTERVAL:g} ~ {MAX_WATCH_INTERVAL:g} 秒之间"
+              "（不指定或 0 表示默认 3 秒）")
         return 2
     if args.offline and args.update_pricing:
         print("[错误] --offline 与 --update-pricing 不能同时使用")
         return 2
     try:
         since, until = parse_date_bounds(args.since, args.until)
+        holidays = parse_holidays(args.holidays)
     except ValueError as exc:
         print(f"[错误] {exc}")
         return 2
 
+    refreshed = None
     if args.update_pricing:
         base_book, _, _ = load_price_book(use_cache=True)
-        res = refresh_price_book(base_book, timeout=10.0)
-        print(refresh_summary_text(res))
-        for vendor in res["vendors"]:
+        refreshed = refresh_price_book(base_book, timeout=10.0)
+        print(refresh_summary_text(refreshed))
+        for vendor in refreshed["vendors"]:
             if not vendor["ok"]:
                 print(f"  [{vendor['name']}] {vendor['error']}")
     price_book, price_source, price_time = load_price_book(use_cache=not args.offline)
+    if (refreshed and refreshed.get("ok") and not refreshed.get("cache_saved")
+            and isinstance(refreshed.get("book"), dict)):
+        # 缓存写入失败时本次运行仍使用刚拉取到的内存价表，避免「显示成功但仍旧价」
+        price_book = refreshed["book"]
+        price_source = (f"在线价表（本次更新 {refreshed.get('ok', 0)} 家 · "
+                        f"缓存写入失败）")
+        price_time = float(refreshed.get("updated_at") or time.time())
     meta, meta_note = load_session_meta(root / "workbuddy.db")
+    account, account_error = resolve_account_arg(meta, getattr(args, "account", ""))
+    if account_error:
+        print(f"[错误] {account_error}")
+        return 2
+    args.account = account
     active_ids = load_active_ids(root / "sessions")
     ctx = Context(
         args=args, root=root, price_book=price_book, price_source=price_source,
@@ -1790,23 +2592,25 @@ def main() -> int:
         active_ids=active_ids,
         excluded_active=active_ids if args.exclude_current else set(),
         since=since, until=until,
-        holidays={s.strip() for s in args.holidays.split(",") if s.strip()},
+        holidays=holidays,
         endpoints=load_model_endpoints(root),
     )
 
     if not args.once:
         interval = args.watch if args.watch > 0 else 3.0
-        return watch_loop(ctx, interval, pause_on_exit=(len(sys.argv) == 1))
+        pause_on_exit = args.pause or (len(sys.argv) == 1)
+        return watch_loop(ctx, interval, pause_on_exit=pause_on_exit)
 
-    snap = collect(ctx)
+    snap = project_account_snapshot(collect(ctx), args.account)
     sys.stdout.write(build_report(ctx, snap))
-    export_files(ctx, snap)
+    msgs = export_files(ctx, snap)
+    export_failed = any(m.startswith("[错误]") for m in msgs)
     if args.pause or (len(sys.argv) == 1 and not args.no_pause):
         try:
             input("\n按回车键退出...")
         except (EOFError, KeyboardInterrupt):
             pass
-    return 0
+    return 2 if export_failed else 0
 
 
 if __name__ == "__main__":

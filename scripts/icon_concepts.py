@@ -214,7 +214,7 @@ def make_sheet(images: dict[int, Image.Image], path: Path) -> None:
 
 
 def main() -> None:
-    CONCEPT_DIR.mkdir(exist_ok=True)
+    CONCEPT_DIR.mkdir(parents=True, exist_ok=True)
     images: dict[int, Image.Image] = {}
     for num, _, _, fn in CONCEPTS:
         canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
