@@ -85,6 +85,9 @@
 - **`--shot` 截图抓到 KPI 数值被裁切的中间态**（打包冒烟发现）：首轮数据到达后 KPI 数值变化触发排队的
   `LayoutRequest`，抓图先于布局完成时卡片仍是等宽中间态、数值标签高度不足；新增 `_shot_grab()` 在各
   `--shot*` 抓图前先处理排队的布局请求，`--account` 预选截图与稳定态几何一致。
+- **文档示例图与版本口径统一**：`docs/images/` 全部 13 张截图（README 示例图）用合成数据 `demo-data/`
+  按 v6.0.0 界面重拍（旧图停留在 v5.8.0 三行工具栏界面）；`SECURITY.md` 支持版本更新为 6.0.x；
+  `docs/AUDIT.md`、`docs/SECURITY-AUDIT.md` 标注为 5.0.1 历史审计归档；`docs/REPOSITORY.md` 同步测试与截图清单。
 
 ### Tests
 
