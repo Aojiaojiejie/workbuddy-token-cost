@@ -5,6 +5,7 @@
 深色数据看板：KPI 卡片 + 可切换指标的时间序列柱状图 + 任务明细表。
 点击任意任务行，会打开该任务独立的图表窗口（今天或自定义单日按小时、其余按天）。
 数据全部只读自 ~/.workbuddy，定价复用 token_cost.py。
+「近 24 小时」为独立分时子窗口：5 分钟区间、打开时统计一次并冻结，关闭窗口后重开才重新统计。
 """
 
 from __future__ import annotations
@@ -12,7 +13,11 @@ from __future__ import annotations
 import argparse
 import calendar
 import copy
+import hashlib
+import json
 import math
+import os
+import re
 import sys
 import tempfile
 import threading
@@ -23,16 +28,19 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (
+    QCoreApplication, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread,
+    QTimer, Signal,
+)
 from PySide6.QtGui import (
-    QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter,
+    QColor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter,
     QPainterPath, QPalette, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QFileDialog,
-    QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMenu,
-    QMessageBox, QPushButton, QSizeGrip, QSizePolicy, QStyle, QStyledItemDelegate,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit,
+    QListView, QMenu, QMessageBox, QPushButton, QSizeGrip, QSizePolicy, QSlider,
+    QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 import token_cost as core
@@ -151,13 +159,17 @@ QComboBox QAbstractItemView {{
     background: {SURFACE_2}; color: {TEXT}; border: 1px solid {BORDER_2};
     border-radius: 8px; padding: 4px; outline: none;
     selection-background-color: {SURFACE_3};
+    min-height: 0px; max-height: 16777215px;
 }}
-QComboBox QAbstractItemView::item {{ padding: 6px 10px; border-radius: 6px; }}
+QComboBox QAbstractItemView::item {{
+    padding: 0px 10px; border-radius: 6px; color: {TEXT};
+}}
+QComboBox QAbstractItemView::item:hover {{ background: {SURFACE_3}; }}
+QComboBox QAbstractItemView::item:selected {{ background: {SURFACE_3}; color: {TEXT}; }}
 
 QComboBox#miniCombo {{
     background: rgba(76, 141, 255, 0.10); border: 1px solid rgba(76, 141, 255, 0.22);
-    border-radius: 9px; padding: 1px 18px 1px 8px; color: #8FB6FF;
-    font-size: 10px; min-height: 18px; max-height: 22px; height: 22px;
+    border-radius: 9px; padding: 1px 18px 1px 8px; color: #8FB6FF; font-size: 10px;
 }}
 QComboBox#miniCombo:hover {{ background: rgba(76, 141, 255, 0.20); }}
 QComboBox#miniCombo:disabled {{ color: {MUTED}; background: rgba(120, 133, 154, 0.10); border-color: {BORDER}; }}
@@ -314,6 +326,48 @@ QToolTip {{
     background: {SURFACE_3}; color: {TEXT}; border: 1px solid {BORDER_2};
     padding: 5px 8px; border-radius: 6px;
 }}
+
+QPushButton#avatarBtn {{
+    background: transparent; border: none; border-radius: 19px; padding: 0px;
+}}
+QPushButton#avatarBtn:hover {{ background: rgba(76, 141, 255, 0.14); }}
+QFrame#settingsPanel {{
+    background: {SURFACE}; border: 1px solid {BORDER_2}; border-radius: 14px;
+}}
+QLabel#settingsTitle {{ color: {TEXT}; font-size: 14px; font-weight: 600; }}
+QLabel#settingsSection {{
+    color: {MUTED}; font-size: 10px; font-weight: 600; letter-spacing: 1px;
+}}
+QLabel#formLabel {{ color: {TEXT_2}; font-size: 12px; }}
+QLabel#settingsHint {{ color: {MUTED}; font-size: 11px; }}
+QFrame#settingsSep {{ background: {BORDER}; border: none; max-height: 1px; min-height: 1px; }}
+QLineEdit#aliasEdit {{
+    background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 8px;
+    padding: 5px 9px; color: {TEXT}; font-size: 12px;
+}}
+QLineEdit#aliasEdit:focus {{ border: 1px solid #3A4A63; }}
+QLineEdit#aliasEdit:disabled {{ color: {MUTED}; background: #12171E; }}
+QPushButton#smallBtn {{
+    background: {SURFACE_2}; border: 1px solid {BORDER}; color: {TEXT_2};
+    border-radius: 8px; padding: 5px 11px; font-size: 11px;
+}}
+QPushButton#smallBtn:hover {{ background: {SURFACE_3}; color: {TEXT}; border-color: {BORDER_2}; }}
+QPushButton#smallPrimary {{
+    background: rgba(255, 122, 47, 0.16); border: 1px solid rgba(255, 122, 47, 0.42);
+    color: {ORANGE_2}; border-radius: 8px; padding: 5px 12px; font-size: 11px; font-weight: 600;
+}}
+QPushButton#smallPrimary:hover {{ background: rgba(255, 122, 47, 0.26); }}
+QFrame#cropStage {{ background: #0A0D12; border: 1px solid {BORDER}; border-radius: 10px; }}
+QSlider::groove:horizontal {{ height: 4px; background: {BORDER}; border-radius: 2px; }}
+QSlider::handle:horizontal {{
+    width: 12px; height: 12px; margin: -5px 0; border-radius: 6px; background: {ORANGE_2};
+}}
+QSlider::sub-page:horizontal {{ background: {ORANGE}; border-radius: 2px; }}
+QFrame#frozenChip {{
+    background: rgba(76, 141, 255, 0.14); border: 1px solid rgba(76, 141, 255, 0.34);
+    border-radius: 10px;
+}}
+QLabel#frozenChipText {{ color: #8FB6FF; font-size: 11px; font-weight: 600; }}
 """
 
 
@@ -363,27 +417,140 @@ ACCOUNT_ALL_TEXT = "全部账号"
 ACCOUNT_UNASSIGNED_TEXT = "未归属账号"
 
 
-def account_label(uid: str, labels: dict) -> str:
-    """账号下拉展示名：当前登录账号带快照昵称（已脱敏），历史账号用短 ID 兜底。"""
+ALIAS_MAX_LEN = 16
+AVATAR_OUTPUT_PX = 256
+_AVATAR_NAME_RE = re.compile(r"[0-9a-f]{16}\.png")
+_ALIAS_TAG_RE = re.compile(r"<[^>]{0,64}>")
+_ALIAS_STRIP_RE = re.compile(r"[<>\x00-\x1f\x7f]")
+_ALIAS_EDGE_DOTS = " .·-—_"
+
+
+def _config_dir() -> Path:
+    """本地偏好（账号备注名 / 头像）目录；绝不写入只读数据源 ~/.workbuddy。"""
+    raw = os.environ.get("WORKBUDDY_TOKEN_COST_CONFIG_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if base:
+        return Path(base) / "WorkBuddyTokenCost"
+    return Path.home() / ".workbuddy_token_cost"
+
+
+def _plain_display(text) -> str:
+    """会进入 QLabel/下拉项（富文本自动识别）的文本：先去 HTML 标签，再去残余尖括号与控制字符。"""
+    plain = _ALIAS_TAG_RE.sub("", str(text or ""))
+    return _ALIAS_STRIP_RE.sub("", plain).strip()
+
+
+def clean_alias(text) -> str:
+    """备注名：在 _plain_display 基础上去掉首尾分隔符并截断到 ALIAS_MAX_LEN。"""
+    plain = _plain_display(text)
+    return plain.strip(_ALIAS_EDGE_DOTS)[:ALIAS_MAX_LEN].strip(_ALIAS_EDGE_DOTS).strip()
+
+
+def account_key(uid: str) -> str:
+    return str(uid or "") or "__all__"
+
+
+def load_prefs() -> dict:
+    """读取本地偏好；文件损坏/缺失时退回空配置，不影响看板启动。"""
+    try:
+        data = json.loads((_config_dir() / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    aliases: dict[str, str] = {}
+    raw_aliases = data.get("aliases")
+    if isinstance(raw_aliases, dict):
+        for uid, name in raw_aliases.items():
+            if not isinstance(uid, str) or not uid or not isinstance(name, str):
+                continue
+            alias = clean_alias(name)
+            if alias:
+                aliases[uid] = alias
+    avatars: dict[str, str] = {}
+    raw_avatars = data.get("avatars")
+    if isinstance(raw_avatars, dict):
+        for uid, name in raw_avatars.items():
+            # 只接受 avatar_save 生成的 16 位十六进制文件名：杜绝路径分隔符与跨盘符名（如 D:evil.png）
+            if (isinstance(uid, str) and uid and isinstance(name, str)
+                    and _AVATAR_NAME_RE.fullmatch(name)):
+                avatars[uid] = name
+    return {"aliases": aliases, "avatars": avatars}
+
+
+def save_prefs(prefs: dict) -> bool:
+    folder = _config_dir()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / "settings.json.tmp"
+        tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, folder / "settings.json")
+        return True
+    except OSError:
+        return False
+
+
+def avatar_save(uid: str, image: QImage) -> bool:
+    """保存裁剪后的头像 PNG 并登记到本地偏好。"""
+    if image is None or image.isNull():
+        return False
+    key = account_key(uid)
+    name = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16] + ".png"
+    folder = _config_dir() / "avatars"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if not image.save(str(folder / name), "PNG"):
+            return False
+    except OSError:
+        return False
+    prefs = load_prefs()
+    prefs["avatars"][key] = name
+    return save_prefs(prefs)
+
+
+def avatar_image_for(uid: str) -> QImage | None:
+    name = (load_prefs().get("avatars") or {}).get(account_key(uid))
+    if not name or not _AVATAR_NAME_RE.fullmatch(name):
+        return None
+    folder = (_config_dir() / "avatars").resolve()
+    path = (folder / name).resolve()
+    if path.parent != folder or not path.is_file():
+        return None
+    img = QImage(str(path))
+    return None if img.isNull() else img
+
+
+def account_label(uid: str, labels: dict, aliases: dict | None = None) -> str:
+    """账号展示名：本地备注名优先，其次登录快照昵称（已脱敏），历史账号用短 ID 兜底。"""
     if not uid:
         return ACCOUNT_UNASSIGNED_TEXT
     if uid == core.UNASSIGNED_ACCOUNT:
         return ACCOUNT_UNASSIGNED_TEXT
     info = (labels or {}).get(uid) or {}
-    nick = str(info.get("nickname") or "")
+    nick = _plain_display(info.get("nickname") or "")
     short = uid[:8]
+    alias = _plain_display((aliases or {}).get(uid) or "")[:ALIAS_MAX_LEN]
+    if alias:
+        return f"{alias} · {nick or short}"
     return f"{nick} · {short}" if nick else f"账号 {short}"
 
 
-def account_tooltip(uid: str, labels: dict, row_n: int, meta_n: int) -> str:
+def account_tooltip(uid: str, labels: dict, row_n: int, meta_n: int,
+                    alias: str = "") -> str:
     info = (labels or {}).get(uid) or {}
+    uid = _plain_display(uid)
+    alias = _plain_display(alias)[:ALIAS_MAX_LEN]
     lines = [f"账号 ID：{uid}"]
+    if alias:
+        lines.append(f"备注名：{alias}")
     if info.get("nickname"):
-        lines.append(f"昵称：{info['nickname']}（当前登录账号）")
+        lines.append(f"昵称：{_plain_display(info['nickname'])}（当前登录账号）")
     else:
         lines.append("历史账号（本地无昵称记录，仅保留其用量日志）")
     if info.get("edition"):
-        lines.append(f"版本：{info['edition']}" + ("（Pro）" if info.get("is_pro") else ""))
+        lines.append(f"版本：{_plain_display(info['edition'])}" + ("（Pro）" if info.get("is_pro") else ""))
     lines.append(f"有用量会话：{row_n} 个 / 数据库会话：{meta_n} 个")
     return "\n".join(lines)
 # 按下到松开位移不超过该像素数仍算点击（可再次点击取消选中），超过才算拖动平移。
@@ -608,6 +775,81 @@ def model_overview(snap) -> list[dict]:
     return out
 
 
+def _sub_slot_agg(base: dict, slots, *, model_view: bool = False,
+                  sub_id: str = "") -> dict | None:
+    """把一组 new_sub_day 桶累加为子 agent 行；无任何用量返回 None。
+
+    全部模型视图与单模型视图共用同一累加器（模型视图额外把 requests/total 换成全记录口径），
+    避免两处字段清单漂移造成子 agent 数字在两个视图下不一致。
+    """
+    agg = {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
+           "all_prompt": 0, "all_hit": 0, "all_miss": 0, "all_output": 0,
+           "all_peak": 0, "all_offpeak": 0,
+           "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
+           "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
+           "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
+           "peak_requests": 0, "offpeak_requests": 0}
+    agg.update(core.scoped_usage_defaults())
+    models: Counter = Counter()
+    all_models: Counter = Counter()
+    model_tokens: Counter = Counter()
+    scoped_models = {p: Counter() for p in ("wb", "api")}
+    scoped_tokens = {p: Counter() for p in ("wb", "api")}
+    for slot in slots:
+        if not slot:
+            continue
+        agg["requests"] += slot.get("requests", 0)
+        agg["all_requests"] += slot.get("all_requests", 0)
+        agg["total"] += slot.get("total", 0)
+        agg["all_tokens"] += slot.get("all_tokens", 0)
+        agg["all_prompt"] += slot.get("all_prompt", 0)
+        agg["all_hit"] += slot.get("all_hit", 0)
+        agg["all_miss"] += slot.get("all_miss", 0)
+        agg["all_output"] += slot.get("all_output", 0)
+        agg["all_peak"] += slot.get("all_peak", 0)
+        agg["all_offpeak"] += slot.get("all_offpeak", 0)
+        agg["cost"] += slot.get("cost", 0.0)
+        agg["cost_wb"] += slot.get("cost_wb", 0.0)
+        agg["cost_api"] += slot.get("cost_api", 0.0)
+        agg["tokens_wb"] += slot.get("tokens_wb", 0)
+        agg["tokens_api"] += slot.get("tokens_api", 0)
+        agg["tokens_local"] += slot.get("tokens_local", 0)
+        agg["credit"] += slot.get("credit", 0.0)
+        agg["credit_records"] += slot.get("credit_recs", 0)
+        agg["no_credit_records"] += slot.get("no_credit", 0)
+        agg["peak_requests"] += slot.get("peak", 0)
+        agg["offpeak_requests"] += slot.get("offpeak", 0)
+        for key in core.SCOPED_USAGE_KEYS:
+            agg[key] += slot.get(key, 0)
+        for prefix in ("wb", "api"):
+            scoped_models[prefix].update(slot.get(prefix + "_models") or {})
+            scoped_tokens[prefix].update(slot.get(prefix + "_model_tokens") or {})
+        for m, n in (slot.get("models") or {}).items():
+            models[m] += n
+        for m, n in (slot.get("all_models") or {}).items():
+            all_models[m] += n
+        for m, n in (slot.get("model_tokens") or {}).items():
+            model_tokens[m] += n
+    if not agg["all_requests"]:
+        return None
+    row = dict(base)
+    row.update(agg)
+    if model_view:
+        # 模型视图展示全部记录口径：未定价/本地用量也显示真实请求与 Token，费用仍按已计价字段
+        row["priced_requests"] = agg["requests"]
+        row["requests"] = agg["all_requests"]
+        row["total"] = agg["all_tokens"]
+        row["sid"] = sub_id
+        row["title"] = base.get("title") or sub_id
+    row["models"] = models
+    row["all_models"] = all_models
+    row["model_tokens"] = model_tokens
+    for prefix in ("wb", "api"):
+        row[prefix + "_models"] = scoped_models[prefix]
+        row[prefix + "_model_tokens"] = scoped_tokens[prefix]
+    return row
+
+
 def sub_model_stats_in_range(snap, model: str, sid: str, dates) -> list[dict]:
     """单模型视图下某会话的子 agent 明细（按模型留档与日期集合聚合）。"""
     by_sub = ((getattr(snap, "sub_model_daily", None) or {}).get(model) or {}).get(sid) or {}
@@ -618,59 +860,33 @@ def sub_model_stats_in_range(snap, model: str, sid: str, dates) -> list[dict]:
     known = {a["sid"]: a for a in (getattr(snap, "subagents", None) or {}).get(sid, [])}
     out = []
     for sub_id, days in by_sub.items():
-        agg = {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
-               "all_prompt": 0, "all_hit": 0, "all_miss": 0, "all_output": 0,
-               "all_peak": 0, "all_offpeak": 0,
-               "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
-               "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
-               "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
-               "peak_requests": 0, "offpeak_requests": 0}
-        agg.update(core.scoped_usage_defaults())
-        models: Counter = Counter()
-        all_models: Counter = Counter()
-        model_tokens: Counter = Counter()
-        scoped_models = {p: Counter() for p in ("wb", "api")}
-        scoped_tokens = {p: Counter() for p in ("wb", "api")}
-        for d, slot in days.items():
-            if d < lo or d > hi:
-                continue
-            for k in ("requests", "all_requests", "total", "all_tokens",
-                      "all_prompt", "all_hit", "all_miss", "all_output",
-                      "all_peak", "all_offpeak",
-                      "cost", "cost_wb", "cost_api", "tokens_wb", "tokens_api",
-                      "tokens_local", "credit"):
-                agg[k] += slot.get(k, 0)
-            agg["peak_requests"] += slot.get("peak", 0)
-            agg["offpeak_requests"] += slot.get("offpeak", 0)
-            agg["credit_records"] += slot.get("credit_recs", 0)
-            agg["no_credit_records"] += slot.get("no_credit", 0)
-            for key in core.SCOPED_USAGE_KEYS:
-                agg[key] += slot.get(key, 0)
-            for p in ("wb", "api"):
-                scoped_models[p].update(slot.get(p + "_models") or {})
-                scoped_tokens[p].update(slot.get(p + "_model_tokens") or {})
-            for m, n in (slot.get("models") or {}).items():
-                models[m] += n
-            for m, n in (slot.get("all_models") or {}).items():
-                all_models[m] += n
-            for m, n in (slot.get("model_tokens") or {}).items():
-                model_tokens[m] += n
-        if not agg["all_requests"]:
-            continue
-        base = known.get(sub_id, {})
-        row = dict(base)
-        row.update(agg)
-        # 模型视图展示全部记录口径：未定价/本地用量也显示真实请求与 Token，费用仍按已计价字段
-        row["priced_requests"] = agg["requests"]
-        row["requests"] = agg["all_requests"]
-        row["total"] = agg["all_tokens"]
-        row.update({"sid": sub_id, "title": base.get("title") or sub_id,
-                    "models": models, "all_models": all_models,
-                    "model_tokens": model_tokens})
-        for p in ("wb", "api"):
-            row[p + "_models"] = scoped_models[p]
-            row[p + "_model_tokens"] = scoped_tokens[p]
-        out.append(row)
+        row = _sub_slot_agg(known.get(sub_id, {}),
+                            (slot for d, slot in days.items() if lo <= d <= hi),
+                            model_view=True, sub_id=sub_id)
+        if row is not None:
+            out.append(row)
+    return out
+
+
+def sub_model_stats_in_slots(snap, model: str, sid: str, slots) -> list[dict]:
+    """单模型视图下按时槽 [(YYYY-MM-DD, slot)] 聚合子 agent（细粒度窗口的 slot 为 0..287 槽位序号）。"""
+    by_sub = ((getattr(snap, "sub_model_daily", None) or {}).get(model) or {}).get(sid) or {}
+    slot_list = list(slots or [])
+    if not by_sub or not slot_list:
+        return []
+    hour_by_sub = (((getattr(snap, "sub_model_hourly", None) or {}).get(model) or {})
+                   .get(sid) or {})
+    if not hour_by_sub:
+        return sub_model_stats_in_range(snap, model, sid, sorted({d for d, _ in slot_list}))
+    known = {a["sid"]: a for a in (getattr(snap, "subagents", None) or {}).get(sid, [])}
+    out = []
+    for sub_id in by_sub:
+        by_hour = hour_by_sub.get(sub_id) or {}
+        row = _sub_slot_agg(known.get(sub_id, {}),
+                            (by_hour.get(d, {}).get(h) for d, h in slot_list),
+                            model_view=True, sub_id=sub_id)
+        if row is not None:
+            out.append(row)
     return out
 
 
@@ -839,7 +1055,19 @@ def sum_buckets(mapping: dict, keys) -> dict:
 
 # ---------------------------------------------------------------- 日期范围
 MIN_RANGE_DATE = date(2000, 1, 1)
+# 主窗口与详情窗口只列自然日预设；「近 24 小时」是独立的冻结子窗口（Window24h），不参与主窗口时间维度
 RANGES = [("today", "今天"), ("7d", "近 7 天"), ("30d", "近 30 天"), ("all", "全部")]
+# 价格变化窗口的「元/日」口径只认自然日预设，与主窗口共用同一份定义，避免两处漂移
+DAY_RANGES = RANGES
+RANGE_TIPS = {
+    "today": "今天（北京时间自然日，按 0–23 整点小时展示）",
+    "7d": "含今天在内的最近 7 个自然日",
+    "30d": "含今天在内的最近 30 个自然日",
+    "all": "全部有记录的自然日",
+}
+WINDOW24_TITLE = "近 24 小时分时"
+WINDOW24_TIP = ("打开「近 24 小时分时」子窗口：以打开时刻为终点往前 24 小时，按 5 分钟区间统计到"
+                "具体分钟；打开时统计一次并冻结，关闭窗口后重新打开才重新统计")
 
 
 def month_first(d: date) -> date:
@@ -901,6 +1129,97 @@ def single_day_iso(range_key: str, custom_start: date | None, custom_end: date |
             and custom_start == custom_end):
         return custom_start.isoformat()
     return ""
+
+
+def window24_slot_count(snap) -> int:
+    span = max(0, int(getattr(snap, "window_end_ms", 0) or 0)
+               - int(getattr(snap, "window_start_ms", 0) or 0))
+    bucket = int(getattr(snap, "slot_bucket_ms", 0) or 0)
+    if bucket <= 0 or span <= 0:
+        return 0
+    return (span + bucket - 1) // bucket
+
+
+def window24_slots(snap) -> list[tuple[str, int]]:
+    """细粒度窗口的槽位列表 [(YYYY-MM-DD, 槽位序号)]，供子 agent/未定价按槽读取。"""
+    start = int(getattr(snap, "window_start_ms", 0) or 0)
+    bucket = int(getattr(snap, "slot_bucket_ms", 0) or 0)
+    out = []
+    for i in range(window24_slot_count(snap)):
+        day = datetime.fromtimestamp((start + i * bucket) / 1000, core.CN_TZ).date().isoformat()
+        out.append((day, i))
+    return out
+
+
+def _merge_slot_bucket(dst: dict, src: dict) -> None:
+    """把同一槽位在两天里的桶（跨午夜的 5 分钟区间）累加合并；数值相加、嵌套计数逐键相加。"""
+    for key, val in src.items():
+        if isinstance(val, dict):
+            tgt = dst.get(key)
+            if not isinstance(tgt, dict):
+                tgt = dst[key] = Counter()
+            for k2, v2 in val.items():
+                if isinstance(v2, (int, float)) and not isinstance(v2, bool):
+                    tgt[k2] = tgt.get(k2, 0) + v2
+                else:
+                    tgt[k2] = v2
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            dst[key] = (dst.get(key) or 0) + val
+        else:
+            dst[key] = val
+
+
+def window_slot_days(snap, idx: int) -> list[str]:
+    """槽位覆盖的自然日列表：跨午夜的槽位（如 23:57–00:02）同时属于前后两天。"""
+    s, e = window24_slot_bounds(snap, idx)
+    first = s.date().isoformat()
+    last = (e - timedelta(milliseconds=1)).date().isoformat()
+    return [first] if last == first else [first, last]
+
+
+def window_flat_slots(day_slots: dict) -> dict:
+    """把 {自然日: {槽位序号: 桶}} 摊平成 {槽位序号: 桶}；跨午夜的同序号槽位合并而非覆盖。"""
+    out: dict = {}
+    for slots in (day_slots or {}).values():
+        for idx, bucket in (slots or {}).items():
+            if not bucket:
+                continue
+            cur = out.get(idx)
+            if cur is None:
+                out[idx] = copy.deepcopy(bucket)
+            else:
+                _merge_slot_bucket(cur, bucket)
+    return out
+
+
+def window_slot_pairs(snap) -> list[tuple[str, int]]:
+    """槽位 × 所属自然日的 (day, slot) 列表：跨午夜槽位展开为两项，供子 agent 槽位聚合逐日读取。"""
+    out: list[tuple[str, int]] = []
+    for i in range(window24_slot_count(snap)):
+        for day in window_slot_days(snap, i):
+            out.append((day, i))
+    return out
+
+
+def window24_slot_bounds(snap, idx: int) -> tuple[datetime, datetime]:
+    start = int(getattr(snap, "window_start_ms", 0) or 0)
+    bucket_ms = int(getattr(snap, "slot_bucket_ms", 0) or 0)
+    s = datetime.fromtimestamp((start + idx * bucket_ms) / 1000, core.CN_TZ)
+    e = datetime.fromtimestamp((start + (idx + 1) * bucket_ms) / 1000, core.CN_TZ)
+    return s, e
+
+
+def window24_slot_label(snap, idx: int) -> str:
+    s, e = window24_slot_bounds(snap, idx)
+    tail = f"{e:%H:%M}" if s.date() == e.date() else f"{e:%m-%d %H:%M}"
+    return f"{s:%m-%d %H:%M}–{tail}"
+
+
+def window24_span_text(start_ms: int, end_ms: int) -> str:
+    s = datetime.fromtimestamp(start_ms / 1000, core.CN_TZ)
+    e = datetime.fromtimestamp(end_ms / 1000, core.CN_TZ)
+    fmt = "%Y-%m-%d %H:%M" if s.year != e.year else "%m-%d %H:%M"
+    return f"{s:{fmt}} → {e:{fmt}}"
 
 
 def hourly_view(snap, day: str):
@@ -1042,65 +1361,30 @@ def sub_stats_in_range(snap, sid: str, dates) -> list[dict]:
     out = []
     for a in subs:
         days = day_map.get(a["sid"], {})
-        agg = {"requests": 0, "all_requests": 0, "total": 0, "all_tokens": 0,
-               "all_prompt": 0, "all_hit": 0, "all_miss": 0, "all_output": 0,
-               "all_peak": 0, "all_offpeak": 0,
-               "cost": 0.0, "cost_wb": 0.0, "cost_api": 0.0,
-               "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
-               "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
-               "peak_requests": 0, "offpeak_requests": 0}
-        agg.update(core.scoped_usage_defaults())
-        models: Counter = Counter()
-        all_models: Counter = Counter()
-        model_tokens: Counter = Counter()
-        scoped_models = {p: Counter() for p in ("wb", "api")}
-        scoped_tokens = {p: Counter() for p in ("wb", "api")}
-        for d, slot in days.items():
-            if d < lo or d > hi:
-                continue
-            agg["requests"] += slot.get("requests", 0)
-            agg["all_requests"] += slot.get("all_requests", 0)
-            agg["total"] += slot.get("total", 0)
-            agg["all_tokens"] += slot.get("all_tokens", 0)
-            agg["all_prompt"] += slot.get("all_prompt", 0)
-            agg["all_hit"] += slot.get("all_hit", 0)
-            agg["all_miss"] += slot.get("all_miss", 0)
-            agg["all_output"] += slot.get("all_output", 0)
-            agg["all_peak"] += slot.get("all_peak", 0)
-            agg["all_offpeak"] += slot.get("all_offpeak", 0)
-            agg["cost"] += slot.get("cost", 0.0)
-            agg["cost_wb"] += slot.get("cost_wb", 0.0)
-            agg["cost_api"] += slot.get("cost_api", 0.0)
-            agg["tokens_wb"] += slot.get("tokens_wb", 0)
-            agg["tokens_api"] += slot.get("tokens_api", 0)
-            agg["tokens_local"] += slot.get("tokens_local", 0)
-            agg["credit"] += slot.get("credit", 0.0)
-            agg["credit_records"] += slot.get("credit_recs", 0)
-            agg["no_credit_records"] += slot.get("no_credit", 0)
-            agg["peak_requests"] += slot.get("peak", 0)
-            agg["offpeak_requests"] += slot.get("offpeak", 0)
-            for key in core.SCOPED_USAGE_KEYS:
-                agg[key] += slot.get(key, 0)
-            for p in ("wb", "api"):
-                scoped_models[p].update(slot.get(p + "_models") or {})
-                scoped_tokens[p].update(slot.get(p + "_model_tokens") or {})
-            for m, n in (slot.get("models") or {}).items():
-                models[m] += n
-            for m, n in (slot.get("all_models") or {}).items():
-                all_models[m] += n
-            for m, n in (slot.get("model_tokens") or {}).items():
-                model_tokens[m] += n
-        if not agg["all_requests"]:
-            continue
-        row = dict(a)
-        row.update(agg)
-        row["models"] = models
-        row["all_models"] = all_models
-        row["model_tokens"] = model_tokens
-        for p in ("wb", "api"):
-            row[p + "_models"] = scoped_models[p]
-            row[p + "_model_tokens"] = scoped_tokens[p]
-        out.append(row)
+        row = _sub_slot_agg(a, (slot for d, slot in days.items() if lo <= d <= hi))
+        if row is not None:
+            out.append(row)
+    return out
+
+
+def sub_stats_in_slots(snap, sid: str, slots) -> list[dict]:
+    """按时槽 [(YYYY-MM-DD, slot), ...] 聚合子 agent（细粒度窗口的 slot 为 0..287 槽位序号）。
+
+    新快照读取 sub_hourly 槽位留档；旧快照缺该留档时退回按日聚合（覆盖窗口涉及的自然日）。
+    """
+    subs = snap.subagents.get(sid, [])
+    slot_list = list(slots or [])
+    if not subs or not slot_list:
+        return []
+    hour_map = (getattr(snap, "sub_hourly", None) or {}).get(sid)
+    if not hour_map:
+        return sub_stats_in_range(snap, sid, sorted({d for d, _ in slot_list}))
+    out = []
+    for a in subs:
+        by_hour = hour_map.get(a["sid"]) or {}
+        row = _sub_slot_agg(a, (by_hour.get(d, {}).get(h) for d, h in slot_list))
+        if row is not None:
+            out.append(row)
     return out
 
 
@@ -1108,6 +1392,270 @@ def resource(name: str) -> Path:
     """定位随包资源；PyInstaller 解包目录优先，源码运行时相对仓库根目录。"""
     base = getattr(sys, "_MEIPASS", None)
     return (Path(base) if base else Path(__file__).resolve().parent) / name
+
+
+# ---------------------------------------------------------------- 头像与裁剪
+_AVATAR_PALETTES = (("#2B5CAB", "#4C8DFF"), ("#8A4B1F", "#FF7A2F"),
+                    ("#3A2E7A", "#A78BFA"), ("#1E5B4A", "#3DDC97"),
+                    ("#7A2F45", "#FF6B6B"), ("#24566B", "#7CC7F5"))
+
+
+class AvatarWidget(QWidget):
+    """圆形头像：有自定义图片时按 cover 裁切绘制，否则按种子色绘制首字母。"""
+
+    clicked = Signal()
+
+    def __init__(self, size: int = 36, parent=None, clickable: bool = False):
+        super().__init__(parent)
+        self._size = int(size)
+        self._image: QImage | None = None
+        self._glyph = "W"
+        self._seed = 0
+        self._hover = False
+        self.setFixedSize(self._size, self._size)
+        if clickable:
+            self.setCursor(Qt.PointingHandCursor)
+            self.setAttribute(Qt.WA_Hover, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def set_avatar(self, image: QImage | None, glyph: str = "W", seed: int = 0) -> None:
+        self._image = image if (image is not None and not image.isNull()) else None
+        text = "".join(str(glyph or "").split())
+        self._glyph = text[:1].upper() if text else "W"
+        self._seed = int(seed)
+        self.update()
+
+    def avatar_glyph(self) -> str:
+        return self._glyph
+
+    def has_custom_image(self) -> bool:
+        return self._image is not None
+
+    def click(self) -> None:
+        self.clicked.emit()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        s = float(min(self.width(), self.height()))
+        rect = QRectF(1.0, 1.0, s - 2.0, s - 2.0)
+        clip = QPainterPath()
+        clip.addEllipse(rect)
+        p.save()
+        p.setClipPath(clip)
+        img = self._image
+        if img is not None:
+            iw, ih = max(1, img.width()), max(1, img.height())
+            scale = max(rect.width() / iw, rect.height() / ih)
+            dw, dh = iw * scale, ih * scale
+            p.drawImage(QRectF(rect.center().x() - dw / 2.0, rect.center().y() - dh / 2.0,
+                               dw, dh), img)
+        else:
+            c0, c1 = _AVATAR_PALETTES[self._seed % len(_AVATAR_PALETTES)]
+            grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            grad.setColorAt(0.0, QColor(c0))
+            grad.setColorAt(1.0, QColor(c1))
+            p.fillRect(rect, grad)
+            p.setPen(QColor("#F4F8FF"))
+            f = QFont(FONT)
+            f.setPixelSize(max(11, int(s * 0.42)))
+            f.setWeight(QFont.DemiBold)
+            p.setFont(f)
+            p.drawText(rect, int(Qt.AlignCenter), self._glyph)
+        p.restore()
+        p.setBrush(Qt.NoBrush)
+        if self._hover:
+            p.setPen(QPen(QColor("#8FB6FF"), 1.5))
+        else:
+            p.setPen(QPen(QColor(BORDER_2), 1.0))
+        p.drawEllipse(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+        p.end()
+
+
+class AvatarCropStage(QWidget):
+    """裁剪舞台：拖动平移、滚轮/滑杆缩放；圆形蒙版内即最终头像范围。"""
+
+    def __init__(self, image: QImage, stage: int = 280, parent=None):
+        super().__init__(parent)
+        self._img = image
+        self._stage = int(stage)
+        self.setFixedSize(self._stage, self._stage)
+        self.setObjectName("cropStage")
+        self.setCursor(Qt.OpenHandCursor)
+        self.zoom = 1.0
+        self.cx = image.width() / 2.0
+        self.cy = image.height() / 2.0
+        self._drag: QPointF | None = None
+        self._clamp()
+
+    def base_scale(self) -> float:
+        return max(self._stage / max(1, self._img.width()),
+                   self._stage / max(1, self._img.height()))
+
+    def view_scale(self) -> float:
+        return self.base_scale() * self.zoom
+
+    def set_zoom(self, value: float) -> None:
+        try:
+            z = float(value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(z):
+            return
+        self.zoom = min(4.0, max(1.0, z))
+        self._clamp()
+        self.update()
+
+    def _clamp(self) -> None:
+        scale = self.view_scale()
+        half_w = (self._stage / 2.0) / scale
+        half_h = (self._stage / 2.0) / scale
+        iw, ih = float(self._img.width()), float(self._img.height())
+        self.cx = min(max(self.cx, min(half_w, iw / 2.0)), max(iw - half_w, iw / 2.0))
+        self.cy = min(max(self.cy, min(half_h, ih / 2.0)), max(ih - half_h, ih / 2.0))
+
+    def render_image(self, size: int = AVATAR_OUTPUT_PX) -> QImage:
+        """按当前缩放/位置输出正方形圆形头像（圆外透明）。"""
+        out = QImage(size, size, QImage.Format_ARGB32)
+        out.fill(Qt.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        clip = QPainterPath()
+        clip.addEllipse(QRectF(0, 0, size, size))
+        p.setClipPath(clip)
+        ratio = size / float(self._stage)
+        scale = self.view_scale() * ratio
+        p.translate(size / 2.0, size / 2.0)
+        p.scale(scale, scale)
+        p.translate(-self.cx, -self.cy)
+        p.drawImage(0, 0, self._img)
+        p.end()
+        return out
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None:
+            delta = event.position() - self._drag
+            self._drag = event.position()
+            scale = self.view_scale()
+            self.cx -= delta.x() / scale
+            self.cy -= delta.y() / scale
+            self._clamp()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+        self.setCursor(Qt.OpenHandCursor)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() / 120.0
+        if delta:
+            self.set_zoom(self.zoom * (1.12 if delta > 0 else 1.0 / 1.12))
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.fillRect(self.rect(), QColor("#0A0D12"))
+        scale = self.view_scale()
+        p.save()
+        p.translate(self._stage / 2.0, self._stage / 2.0)
+        p.scale(scale, scale)
+        p.translate(-self.cx, -self.cy)
+        p.drawImage(0, 0, self._img)
+        p.restore()
+        mask = QPainterPath()
+        mask.addRect(QRectF(0, 0, self._stage, self._stage))
+        mask.addEllipse(QRectF(6, 6, self._stage - 12, self._stage - 12))
+        p.fillPath(mask, QColor(6, 9, 13, 176))
+        p.setPen(QPen(QColor("#FFFFFF"), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QRectF(6, 6, self._stage - 12, self._stage - 12))
+        p.end()
+
+
+class AvatarCropDialog(QDialog):
+    """裁剪并更换头像：拖动/缩放后输出 256×256 圆形 PNG。"""
+
+    def __init__(self, image: QImage, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self._result: QImage | None = None
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        card = QFrame()
+        card.setObjectName("settingsPanel")
+        outer.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+        title = QLabel("裁剪并更换头像")
+        title.setObjectName("settingsTitle")
+        lay.addWidget(title)
+        self.stage = AvatarCropStage(image, 280)
+        lay.addWidget(self.stage, 0, Qt.AlignHCenter)
+        hint = QLabel("拖动图片调整位置，滚轮或滑块缩放；圆形范围内即最终头像（256×256）")
+        hint.setObjectName("settingsHint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        zrow = QHBoxLayout()
+        zrow.setSpacing(8)
+        zl = QLabel("缩放")
+        zl.setObjectName("formLabel")
+        zrow.addWidget(zl)
+        self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setRange(100, 400)
+        self.zoom_slider.setValue(100)
+        self.zoom_slider.valueChanged.connect(self._on_zoom)
+        zrow.addWidget(self.zoom_slider, 1)
+        lay.addLayout(zrow)
+        brow = QHBoxLayout()
+        brow.setSpacing(8)
+        brow.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setObjectName("smallBtn")
+        self.cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_btn.clicked.connect(lambda *_: self.reject())
+        brow.addWidget(self.cancel_btn)
+        self.ok_btn = QPushButton("保存头像")
+        self.ok_btn.setObjectName("smallPrimary")
+        self.ok_btn.setCursor(Qt.PointingHandCursor)
+        self.ok_btn.clicked.connect(lambda *_: self._accept())
+        brow.addWidget(self.ok_btn)
+        lay.addLayout(brow)
+
+    def _on_zoom(self, value: int) -> None:
+        self.stage.set_zoom(value / 100.0)
+
+    def _accept(self) -> None:
+        self._result = self.stage.render_image(AVATAR_OUTPUT_PX)
+        self.accept()
+
+    def result_image(self) -> QImage | None:
+        return self._result
 
 
 # ---------------------------------------------------------------- 基础控件
@@ -1313,11 +1861,11 @@ class EfficiencyCard(QFrame):
 
 
 class Segmented(QWidget):
-    """分段选择器（今天 / 近 7 天 / 近 30 天 / 全部）。"""
+    """分段选择器（选项由调用方传入：时间预设、图表指标、表页切换等）。"""
 
     changed = Signal(str)
 
-    def __init__(self, options, current: str = "", parent=None):
+    def __init__(self, options, current: str = "", parent=None, tips: dict | None = None):
         super().__init__(parent)
         self.setObjectName("segwrap")
         lay = QHBoxLayout(self)
@@ -1334,6 +1882,8 @@ class Segmented(QWidget):
             btn.setObjectName("seg")
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
+            if tips and tips.get(key):
+                btn.setToolTip(tips[key])
             btn.setChecked(key == current)
             btn.clicked.connect(lambda _=False, k=key: self._on_click(k))
             self._group.addButton(btn)
@@ -1366,14 +1916,79 @@ class Segmented(QWidget):
                 self._group.buttons()[i].setText(text)
 
 
+class ComboItemDelegate(QStyledItemDelegate):
+    """固定行高：Qt 弹层按 sizeHintForRow 预算高度，若行高随样式/字体事后变化会被截断出滚动箭头。"""
+
+    ROW_H = 32
+
+    def __init__(self, parent=None, row_h: int = ROW_H):
+        super().__init__(parent)
+        self._row_h = int(row_h)
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        return QSize(size.width(), self._row_h)
+
+
+def _configure_combo_popup(combo: QComboBox, min_width: int = 0,
+                           max_visible: int = 16) -> None:
+    """下拉弹层统一用自建 QListView：固定行高、随内容完整展开、不被下拉框自身高度截断。"""
+    view = QListView(combo)
+    view.setObjectName("comboPopupList")
+    view.setFrameShape(QFrame.NoFrame)
+    view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    view.setTextElideMode(Qt.ElideRight)
+    view.setUniformItemSizes(True)
+    view.setSpacing(0)
+    view.setItemDelegate(ComboItemDelegate(view))
+    if min_width > 0:
+        view.setMinimumWidth(min_width)
+    combo.setView(view)
+    combo.setMaxVisibleItems(max_visible)
+
+
 class ChevronCombo(QComboBox):
     """自绘箭头的下拉框，避免深色主题下箭头不可见。"""
 
     def __init__(self, items, parent=None):
         super().__init__(parent)
+        _configure_combo_popup(self)
         self.addItems(items)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(30)
+
+    def wheelEvent(self, event):
+        # 滚轮用于滚动页面/图表时不误改筛选值，必须点开列表选择
+        event.ignore()
+
+    def showPopup(self):  # noqa: N802 (Qt 命名)
+        super().showPopup()
+        self._fit_popup_to_items()
+
+    def _fit_popup_to_items(self) -> None:
+        """按实际行高撑开弹层：QComboBox 自算的高度会沿用旧行高，导致列表被截断出滚动箭头。"""
+        view = self.view()
+        n = self.count()
+        if view is None or n <= 0:
+            return
+        popup = view.window()
+        if popup is None or popup is self:
+            return
+        visible = min(n, max(1, self.maxVisibleItems()))
+        row_h = int(view.sizeHintForRow(0) or ComboItemDelegate.ROW_H)
+        # 样式表 padding/边框已计入 contentsMargins；刚 showPopup 时容器布局还没回填几何，
+        # 直接把列表固定成「可见行数 × 行高 + 上下内边距」，弹层容器会跟着收缩到刚好包住列表
+        margins = view.contentsMargins()
+        extra = max(0, margins.top() + margins.bottom())
+        target_view_h = visible * row_h + extra
+        if view.minimumHeight() != target_view_h or view.maximumHeight() != target_view_h:
+            view.setFixedHeight(target_view_h)
+        scr = QApplication.screenAt(popup.frameGeometry().center()) or QApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+            bottom = popup.pos().y() + popup.height()
+            if bottom > avail.bottom() - 4:
+                popup.move(popup.pos().x(), max(avail.top() + 4, avail.bottom() - 4 - popup.height()))
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -1396,6 +2011,7 @@ class ScopeCombo(ChevronCombo):
         self._labels = labels
         self._value = value if value in labels else "all"
         super().__init__([labels[k] for k in SCOPE_OPTIONS], parent)
+        _configure_combo_popup(self, min_width=132)
         self.setObjectName("miniCombo")
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(22)
@@ -1434,6 +2050,7 @@ class ModelCombo(ChevronCombo):
 
     def __init__(self, parent=None):
         super().__init__(["无模型"], parent)
+        _configure_combo_popup(self, min_width=200)
         self._ids: list[str] = []
         self.setObjectName("miniCombo")
         self.setCursor(Qt.PointingHandCursor)
@@ -3336,6 +3953,916 @@ class TaskWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
+# ---------------------------------------------------------------- 账号与设置面板
+class SettingsPopover(QFrame):
+    """右上角头像下拉的设置面板：账号切换/命名/头像 + 低频操作（间隔、暂停、导出、计价）。"""
+
+    closed = Signal()
+
+    def __init__(self, owner):
+        super().__init__(owner, Qt.Popup | Qt.FramelessWindowHint)
+        self.owner = owner
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(376)
+        self.setFocusPolicy(Qt.StrongFocus)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        panel = QFrame()
+        panel.setObjectName("settingsPanel")
+        outer.addWidget(panel)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(9)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        ttl = QLabel("账号与设置")
+        ttl.setObjectName("settingsTitle")
+        head.addWidget(ttl)
+        head.addStretch(1)
+        self.summary = QLabel("")
+        self.summary.setObjectName("settingsHint")
+        head.addWidget(self.summary)
+        lay.addLayout(head)
+
+        acct = QHBoxLayout()
+        acct.setSpacing(10)
+        self.avatar = AvatarWidget(46)
+        acct.addWidget(self.avatar)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        self.acct_title = ElidedLabel("全部账号", TEXT, 13, QFont.DemiBold)
+        col.addWidget(self.acct_title)
+        self.acct_sub = ElidedLabel("", MUTED, 11, QFont.Normal)
+        col.addWidget(self.acct_sub)
+        acct.addLayout(col, 1)
+        self.change_avatar_btn = QPushButton("换头像…")
+        self.change_avatar_btn.setObjectName("smallBtn")
+        self.change_avatar_btn.setCursor(Qt.PointingHandCursor)
+        self.change_avatar_btn.setToolTip("更换头像：选择图片并裁剪为圆形头像（仅保存在本机）")
+        self.change_avatar_btn.clicked.connect(lambda *_: self.owner.change_avatar())
+        acct.addWidget(self.change_avatar_btn, 0, Qt.AlignVCenter)
+        lay.addLayout(acct)
+
+        self.account_box = ChevronCombo([ACCOUNT_ALL_TEXT])
+        self.account_box.setMinimumHeight(32)
+        self.account_box.setToolTip(
+            "切换账号（展开列表）：查看全部账号或单个账号；KPI / 主图 / 任务表 / 详情 / 价格变化 / 使用报告 / 导出同步联动")
+        self.account_box.currentIndexChanged.connect(self.owner.on_account_changed)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lab = QLabel("切换账号")
+        lab.setObjectName("formLabel")
+        lab.setFixedWidth(60)
+        row.addWidget(lab)
+        row.addWidget(self.account_box, 1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        lab = QLabel("账号名称")
+        lab.setObjectName("formLabel")
+        lab.setFixedWidth(60)
+        row.addWidget(lab)
+        self.alias_edit = QLineEdit()
+        self.alias_edit.setObjectName("aliasEdit")
+        self.alias_edit.setMaxLength(ALIAS_MAX_LEN * 3)
+        self.alias_edit.setPlaceholderText("给账号起个名字，例如：主号")
+        self.alias_edit.returnPressed.connect(lambda: self.owner.save_alias())
+        row.addWidget(self.alias_edit, 1)
+        self.alias_save = QPushButton("保存")
+        self.alias_save.setObjectName("smallPrimary")
+        self.alias_save.setCursor(Qt.PointingHandCursor)
+        self.alias_save.setToolTip("保存当前账号的本地备注名（退出登录后也能认出账号；留空保存恢复默认显示）")
+        self.alias_save.clicked.connect(lambda *_: self.owner.save_alias())
+        row.addWidget(self.alias_save)
+        lay.addLayout(row)
+
+        lay.addWidget(self._sep())
+        sec = QLabel("刷新与导出")
+        sec.setObjectName("settingsSection")
+        lay.addWidget(sec)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lab = QLabel("更新间隔")
+        lab.setObjectName("formLabel")
+        lab.setFixedWidth(60)
+        row.addWidget(lab)
+        self.interval_box = ChevronCombo(["1s", "2s", "3s", "5s", "10s"])
+        self.interval_box.setFixedWidth(76)
+        self.interval_box.setToolTip("自动刷新间隔")
+        cur_iv = _coerce_interval(owner.opts.interval)
+        cur = f"{int(cur_iv)}s" if cur_iv.is_integer() else "3s"
+        self.interval_box.setCurrentText(cur if cur in ("1s", "2s", "3s", "5s", "10s") else "3s")
+        self.interval_box.currentTextChanged.connect(lambda *_: self.owner.interval_changed())
+        row.addWidget(self.interval_box)
+        row.addSpacing(6)
+        self.pause_btn = QPushButton("暂停")
+        self.pause_btn.setObjectName("toggle")
+        self.pause_btn.setCheckable(True)
+        self.pause_btn.setCursor(Qt.PointingHandCursor)
+        self.pause_btn.setToolTip("暂停 / 继续自动刷新")
+        self.pause_btn.setMinimumHeight(30)
+        self.pause_btn.clicked.connect(lambda *_: self.owner.toggle_pause())
+        row.addWidget(self.pause_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lab = QLabel("导出数据")
+        lab.setObjectName("formLabel")
+        lab.setFixedWidth(60)
+        row.addWidget(lab)
+        self.export_btn = QPushButton("导出")
+        self.export_btn.setObjectName("smallPrimary")
+        self.export_btn.setCursor(Qt.PointingHandCursor)
+        self.export_btn.setToolTip("按当前时间范围 / 账号 / 模型导出 CSV 或 JSON")
+        menu = QMenu(self.export_btn)
+        menu.addAction("导出当前范围 CSV（逐会话）", lambda: self.owner.export("csv"))
+        menu.addAction("导出当前范围 JSON（含每日/分时）", lambda: self.owner.export("json"))
+        self.export_btn.setMenu(menu)
+        row.addWidget(self.export_btn)
+        ehint = ElidedLabel("CSV 逐会话 / JSON 含每日与分时聚合", MUTED, 11, QFont.Normal)
+        ehint.setObjectName("settingsHint")
+        ehint.setToolTip("CSV 逐会话 / JSON 含每日与分时聚合")
+        row.addWidget(ehint, 1)
+        lay.addLayout(row)
+
+        lay.addWidget(self._sep())
+        sec = QLabel("计价")
+        sec.setObjectName("settingsSection")
+        lay.addWidget(sec)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lab = QLabel("计价范围")
+        lab.setObjectName("formLabel")
+        lab.setFixedWidth(60)
+        row.addWidget(lab)
+        self.scope = ChevronCombo(["按模型动态计价", "未定价模型按 Flash 估算"])
+        self.scope.setFixedHeight(30)
+        self.scope.setToolTip("按模型动态计价；或把未定价模型按 DeepSeek Flash 价估算（结果会标注「估算」）")
+        self.scope.currentTextChanged.connect(lambda _: self.owner.filters_changed())
+        row.addWidget(self.scope, 1)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lab = QLabel("峰谷计价")
+        lab.setObjectName("formLabel")
+        lab.setFixedWidth(60)
+        row.addWidget(lab)
+        self.peak = ChevronCombo(["按时间自动", "全部按高峰", "全部按闲时"])
+        self.peak.setFixedHeight(30)
+        self.peak.setToolTip("DeepSeek 分峰谷价：按请求时间自动判定，或统一按高峰 / 闲时计价")
+        self.peak.currentTextChanged.connect(lambda _: self.owner.filters_changed())
+        row.addWidget(self.peak, 1)
+        lay.addLayout(row)
+
+        foot = QLabel("账号名称与头像仅保存在本机，不写入 ~/.workbuddy 数据源")
+        foot.setObjectName("settingsHint")
+        foot.setWordWrap(True)
+        lay.addWidget(foot)
+
+        owner.account_box = self.account_box
+        owner.scope = self.scope
+        owner.peak = self.peak
+        owner.interval_box = self.interval_box
+        owner.pause_btn = self.pause_btn
+        owner.export_btn = self.export_btn
+
+    def _sep(self):
+        line = QFrame()
+        line.setObjectName("settingsSep")
+        line.setFixedHeight(1)
+        return line
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.closed.emit()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(event)
+
+
+# ---------------------------------------------------------------- 近 24 小时分时子窗口
+def window_unpriced_slot_counts(snap, scope: str) -> dict:
+    """按槽位汇总未定价模型的请求数（从单模型细粒度留档还原；无未定价模型返回空）。"""
+    names = set()
+    for row in (getattr(snap, "rows", None) or []):
+        names |= set(row.get("unpriced_canon") or ())
+        names |= {core.canonical_model(n) for n in (row.get("unpriced") or ())}
+    if not names:
+        return {}
+    prefixes = ("wb", "api") if scope == "all" else (scope,)
+    counts: dict = {}
+    for model, by_sid in (getattr(snap, "model_hourly_by_session_day", None) or {}).items():
+        if model not in names:
+            continue
+        for days in (by_sid or {}).values():
+            for slots in (days or {}).values():
+                for idx, bucket in (slots or {}).items():
+                    if not isinstance(bucket, dict):
+                        continue
+                    n = 0
+                    for prefix in prefixes:
+                        n += int(bucket.get(prefix + "_requests") or 0)
+                    if n:
+                        counts[idx] = counts.get(idx, 0) + n
+    return counts
+
+
+class Window24hLoader(QThread):
+    """后台一次性采集近 24 小时窗口（只读缓存文件 + 分钟槽位归档，不触碰主界面快照）。"""
+
+    ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, ctx, start_ms: int, end_ms: int, bucket_ms: int, account: str,
+                 parent=None):
+        super().__init__(parent)
+        self._ctx = ctx
+        self._start = int(start_ms)
+        self._end = int(end_ms)
+        self._bucket = int(bucket_ms)
+        self._account = str(account or "")
+
+    def run(self):
+        try:
+            ctx = replace(self._ctx, hour_start_ms=self._start, hour_end_ms=self._end,
+                          slot_bucket_ms=self._bucket, slot_origin_ms=self._start)
+            snap = core.collect(ctx)
+            view = core.project_account_snapshot(snap, self._account)
+            self.ready.emit(view)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class Window24h(QDialog):
+    """近 24 小时分时子窗口：打开瞬间统计一次并冻结，关闭前不随主界面扫描刷新。"""
+
+    closed = Signal()
+    TASK_HEADS = ["#", "任务", "模型", "子 agent", "请求", "输入", "命中率",
+                  "输出", "总 Token", "积分", "费用 (CNY)"]
+    TASK_WIDTHS = [34, 0, 96, 76, 62, 74, 62, 68, 84, 78, 92]
+    SLOT_HEADS = ["时间区间", "请求", "输入", "输出", "总 Token", "积分", "费用 (CNY)"]
+
+    def __init__(self, parent, job: dict, anchor: datetime | None = None):
+        super().__init__(parent, Qt.Window | Qt.FramelessWindowHint)
+        self.owner = parent
+        self.job = dict(job or {})
+        self.snap = None
+        self._closed_sent = False
+        self._closing = False
+        self._drag = None
+        self._loader = None
+        self._slots: list[tuple[str, int]] = []
+        self._slot_pairs: list[tuple[str, int]] = []
+        self._n = 0
+        self._flat_total: dict = {}
+        self._labels: list[str] = []
+        self._tips: list[str] = []
+        self.metric_key = "cost"
+        self.table_mode = "slots"
+        self.cost_scope = self.job.get("cost_scope", "all")
+        self.start_ms, self.end_ms, self.bucket_ms = core.window24_bounds_ms(anchor)
+        self._opened_dt = datetime.now(core.CN_TZ)
+        self.setObjectName("root")
+        self.setWindowTitle(f"{WINDOW24_TITLE} · 已冻结")
+        scr = QApplication.primaryScreen().availableGeometry()
+        min_w = min(980, max(720, scr.width() - 40))
+        min_h = min(680, max(520, scr.height() - 40))
+        self.setMinimumSize(min_w, min_h)
+        self.resize(max(min_w, min(1180, scr.width() - 16)),
+                    max(min_h, min(880, scr.height() - 16)))
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_header())
+        body = QWidget()
+        body.setObjectName("root")
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(18, 10, 18, 10)
+        lay.setSpacing(10)
+
+        self.meta_label = ElidedLabel("", MUTED, 11, QFont.Normal)
+        self.meta_label.setObjectName("hint")
+        lay.addWidget(self.meta_label)
+
+        krow = QHBoxLayout()
+        krow.setSpacing(10)
+        self.k_cost = KpiCard("消费金额", ORANGE, compact=True)
+        self.scope_btn = ScopeCombo(SCOPE_LABELS, self.cost_scope)
+        self.scope_btn.setToolTip("金额口径（展开列表）：只作用于本冻结窗口的展示，不改动主界面与其它窗口")
+        self.scope_btn.changed.connect(self._on_scope)
+        self.k_cost.add_accessory(self.scope_btn)
+        self.k_req = KpiCard("请求次数", BLUE, compact=True)
+        self.k_tok = KpiCard("Tokens", SKY, compact=True)
+        self.k_hit = KpiCard("缓存命中率", GREEN, compact=True)
+        self.k_credit = KpiCard("积分", VIOLET, compact=True)
+        for c in (self.k_cost, self.k_req, self.k_tok, self.k_hit, self.k_credit):
+            krow.addWidget(c, 1)
+        lay.addLayout(krow)
+        lay.addWidget(self._build_chart_card(), 5)
+        lay.addWidget(self._build_table_card(), 5)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        self.status = QLabel("正在统计近 24 小时…")
+        self.status.setObjectName("hint")
+        foot.addWidget(self.status)
+        foot.addStretch(1)
+        self.frozen_note = QLabel(f"数据冻结于 {self._opened_dt:%m-%d %H:%M:%S} · 关闭后重开才重新统计")
+        self.frozen_note.setObjectName("hint")
+        foot.addWidget(self.frozen_note)
+        lay.addLayout(foot)
+        outer.addWidget(body, 1)
+
+        grip = QSizeGrip(self)
+        grip.setFixedSize(16, 16)
+        grip.setStyleSheet("background: transparent;")
+        self._grip = grip
+
+        self._loader = Window24hLoader(self.job.get("ctx"), self.start_ms, self.end_ms,
+                                       self.bucket_ms, self.job.get("account", ""), self)
+        self._loader.ready.connect(self._on_loaded)
+        self._loader.failed.connect(self._on_failed)
+        self._loader.start()
+
+    # ---- 头
+    def _build_header(self):
+        bar = QFrame()
+        bar.setObjectName("titlebar")
+        bar.setFixedHeight(54)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(18, 0, 12, 0)
+        lay.setSpacing(10)
+        title = ElidedLabel(WINDOW24_TITLE, TEXT, 14, QFont.DemiBold)
+        title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lay.addWidget(title, 1)
+        self.span_chip = QLabel(
+            f"{window24_span_text(self.start_ms, self.end_ms)} · 每 {self.bucket_ms // 60000} 分钟")
+        self.span_chip.setObjectName("chip")
+        self.span_chip.setFixedHeight(22)
+        self.span_chip.setAlignment(Qt.AlignCenter)
+        self.span_chip.setToolTip(
+            f"统计窗口（左闭右开）：{window24_span_text(self.start_ms, self.end_ms)}\n"
+            "以打开窗口的时刻为终点往前 24 小时，精确到整分钟")
+        lay.addWidget(self.span_chip)
+        frozen = QFrame()
+        frozen.setObjectName("frozenChip")
+        fl = QHBoxLayout(frozen)
+        fl.setContentsMargins(8, 2, 9, 2)
+        fl.setSpacing(4)
+        dot = QLabel("●")
+        dot.setStyleSheet("color:#8FB6FF; font-size:8px;")
+        fl.addWidget(dot)
+        ft = QLabel("已冻结 · 关闭前不刷新")
+        ft.setObjectName("frozenChipText")
+        fl.addWidget(ft)
+        frozen.setToolTip("本窗口只在打开时统计一次；主界面后续扫描不会改动这里的数字，关闭后重新打开才会重新统计")
+        lay.addWidget(frozen)
+        close = QPushButton("✕")
+        close.setObjectName("winbtn")
+        close.setCursor(Qt.PointingHandCursor)
+        close.clicked.connect(lambda *_: self.close())
+        lay.addWidget(close)
+        bar.mousePressEvent = self._press
+        bar.mouseMoveEvent = self._move
+        bar.mouseReleaseEvent = self._release
+        return bar
+
+    def _press(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def _move(self, e):
+        if self._drag is not None and e.buttons() & Qt.LeftButton:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def _release(self, e):
+        self._drag = None
+
+    # ---- 主体
+    def _build_chart_card(self):
+        card = QFrame()
+        card.setObjectName("card")
+        card.setMinimumHeight(190)
+        card.setMaximumHeight(360)
+        card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.chart_title = QLabel("消费金额（CNY）")
+        self.chart_title.setObjectName("cardTitle")
+        head.addWidget(self.chart_title)
+        self.chart_total = QLabel("¥0.00")
+        self.chart_total.setStyleSheet(
+            f"color:{TEXT}; font-family:'{NUM}'; font-size:17px; font-weight:700;")
+        head.addWidget(self.chart_total)
+        self.chart_meta = ElidedLabel("", MUTED, 11, QFont.Normal)
+        self.chart_meta.setObjectName("cardMeta")
+        head.addWidget(self.chart_meta, 1)
+        self.metric_seg = Segmented(METRICS, self.metric_key)
+        self.metric_seg.changed.connect(self._on_metric)
+        head.addWidget(self.metric_seg)
+        lay.addLayout(head)
+        self.chart = TimeSeriesChart(ORANGE, "bar")
+        self.chart.setMinimumHeight(120)
+        self.chart.set_data([], empty="正在统计近 24 小时…")
+        lay.addWidget(self.chart, 1)
+        return card
+
+    def _build_table_card(self):
+        card = QFrame()
+        card.setObjectName("card")
+        card.setMinimumHeight(170)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(8, 10, 8, 8)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        head.setContentsMargins(8, 0, 8, 0)
+        head.setSpacing(8)
+        self.table_title = QLabel("分时区间明细")
+        self.table_title.setObjectName("sectionTitle")
+        head.addWidget(self.table_title)
+        self.table_hint = QLabel("")
+        self.table_hint.setObjectName("hint")
+        head.addWidget(self.table_hint)
+        head.addStretch(1)
+        self.table_seg = Segmented([("slots", "分时区间"), ("tasks", "任务明细")], "slots")
+        self.table_seg.changed.connect(self._on_table_mode)
+        head.addWidget(self.table_seg)
+        lay.addLayout(head)
+        self.table = SessionTable(0, len(self.SLOT_HEADS))
+        self.table.setHorizontalHeaderLabels(self.SLOT_HEADS)
+        hh = self.table.horizontalHeader()
+        hh.setHighlightSections(False)
+        hh.setSectionResizeMode(QHeaderView.Stretch)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.empty_text = "正在统计近 24 小时…"
+        lay.addWidget(self.table, 1)
+        return card
+
+    # ---- 数据加载（只发生一次）
+    def _on_loaded(self, snap):
+        if self._closing or self.snap is not None:
+            return
+        self.snap = snap
+        self._slots = window24_slots(snap)
+        self._slot_pairs = window_slot_pairs(snap)
+        self._n = len(self._slots)
+        self._flat_total = window_flat_slots(getattr(snap, "hourly_total_by_day", None) or {})
+        self._labels, self._tips = [], []
+        for i in range(self._n):
+            s, _e = window24_slot_bounds(snap, i)
+            self._labels.append(s.strftime("%H:%M"))
+            self._tips.append(window24_slot_label(snap, i))
+        minutes = max(1, self.bucket_ms // 60000)
+        self.span_chip.setToolTip(
+            f"统计窗口（左闭右开）：{window24_span_text(self.start_ms, self.end_ms)}\n"
+            f"共 {self._n} 个 {minutes} 分钟区间，精确到具体分钟")
+        self.status.setText(
+            f"统计完成 · 窗口内 {snap.usage_records:,} 条记录 · 耗时 {snap.elapsed:.2f}s · "
+            "主界面后续刷新不会改动本窗口")
+        self._render_all()
+
+    def _on_failed(self, message: str):
+        if self._closing:
+            return
+        self.status.setText(f"统计失败：{message}")
+        self.chart.set_data([], empty=f"统计失败：{message}")
+        self.table.setRowCount(0)
+        self.table.empty_text = "统计失败"
+        # 表本来 0 行时 setRowCount(0) 不触发重绘，空态文案会停在「正在统计…」
+        self.table.viewport().update()
+
+    # ---- 指标与口径
+    def _on_scope(self, scope: str):
+        if scope not in SCOPE_LABELS:
+            scope = "all"
+        self.cost_scope = scope
+        self._render_all()
+
+    def _on_metric(self, key: str):
+        self.metric_key = key
+        self._render_all()
+
+    def _on_table_mode(self, key: str):
+        self.table_mode = key
+        if self.snap is not None:
+            self._render_tables()
+
+    def _metric_meta(self):
+        return {
+            "cost": ("消费金额（CNY）", lambda v: f"¥{v:,.2f}", lambda v: f"¥{v:,.2f}"),
+            "requests": ("API 请求次数", lambda v: f"{v:,.0f}", lambda v: f"{v:,.0f} 次"),
+            "tokens": ("Tokens", lambda v: fmt_tokens(v),
+                       lambda v: f"{fmt_tokens(v)} tokens"),
+            "credits": ("积分消耗", lambda v: f"{v:,.1f}", lambda v: f"{v:,.1f} 积分"),
+        }[self.metric_key]
+
+    def _metric_value(self, b: dict) -> float:
+        if self.metric_key == "cost":
+            return float(b.get(COST_FIELDS[self.cost_scope], 0.0) or 0.0)
+        usage = scoped_usage(b, self.cost_scope)
+        if self.metric_key == "requests":
+            return float(usage["requests"])
+        if self.metric_key == "credits":
+            return float(usage["credit"])
+        return float(usage["total"])
+
+    def _agg(self) -> dict:
+        return sum_buckets(self._flat_total, list(range(self._n)))
+
+    def _unpriced_models(self) -> set:
+        names = set()
+        for row in (self.snap.rows if self.snap else []):
+            names |= set(row.get("unpriced") or ())
+        return names
+
+    def _render_all(self):
+        if self.snap is None:
+            return
+        self._render_meta()
+        self._render_kpis()
+        self._render_chart()
+        self._render_tables()
+
+    def _render_meta(self):
+        minutes = max(1, self.bucket_ms // 60000)
+        parts = [f"{minutes} 分钟/格", f"{self._n} 个区间", "近 24 小时"]
+        parts.append(f"账号 {self.job.get('account_label') or ACCOUNT_ALL_TEXT}")
+        mf = self.job.get("model_filter") or ""
+        parts.append(f"模型 {mf}" if mf else "全部模型")
+        parts.append(f"金额口径 {SCOPE_LABELS.get(self.cost_scope, '全部调用')}")
+        parts.append("计价 未定价按 Flash 估算" if self.job.get("estimate") else "计价 按模型动态计价")
+        parts.append(f"峰谷 {self.job.get('peak_label') or '按时间自动'}")
+        text = " · ".join(parts)
+        self.meta_label.setText(text)
+        self.meta_label.setToolTip(text + "\n以上条件与数据均在打开窗口时固定，不随后续主界面操作变化")
+
+    def _render_kpis(self):
+        agg = self._agg()
+        usage = scoped_usage(agg, self.cost_scope)
+        scope = self.cost_scope
+        field = COST_FIELDS[scope]
+        shown_cost = float(agg.get(field, 0.0) or 0.0)
+        unpriced = bool(self._unpriced_models())
+        minutes = max(1, self.bucket_ms // 60000)
+        self.k_cost.set_value(
+            fmt_money(shown_cost), "CNY",
+            f"近 24 小时 · 平台 {agg['cost_wb']:.2f} · 自付 {agg['cost_api']:.2f}"
+            + (" · 含未定价调用，不折算" if unpriced else ""))
+        self.k_req.set_value(
+            fmt_int(usage["requests"]), "次",
+            f"平均 {usage['requests'] / max(1, self._n):.2f} 次 / {minutes} 分钟")
+        self.k_tok.set_value(
+            fmt_tokens(usage["total"]), "tokens",
+            f"输入 {fmt_tokens(usage['prompt'])} · 输出 {fmt_tokens(usage['output'])}")
+        hit = 100 * usage["hit"] / usage["prompt"] if usage["prompt"] else 0.0
+        self.k_hit.set_value(
+            f"{hit:.2f}%", "命中率",
+            f"命中 {fmt_tokens(usage['hit'])} · 未命中 {fmt_tokens(usage['miss'])}")
+        cr, cr_recs, cr_miss = (usage["credit"], usage["credit_records"],
+                                usage["no_credit_records"])
+        cr_sub = "近 24 小时累计 · 平台扣减"
+        if cr_miss:
+            cr_sub += f" · {cr_miss:,} 条无记录"
+        if scope == "api":
+            self.k_credit.set_value("—", "积分", "自付 API 不消耗积分")
+        elif cr_recs:
+            self.k_credit.set_value(f"{cr:,.1f}", "积分*" if cr_miss else "积分", cr_sub)
+        elif cr_miss:
+            self.k_credit.set_value("—", "积分", cr_sub)
+        elif usage["requests"]:
+            self.k_credit.set_value("—", "积分", "该窗口调用不消耗平台积分（自付/本地不计）")
+        else:
+            self.k_credit.set_value("—", "积分", "该窗口无用量")
+        self.scope_btn.set_value(scope)
+
+    def _render_chart(self):
+        title, head_fmt, tip_fmt = self._metric_meta()
+        self.chart_title.setText(title)
+        credit_field = {"api": "api_no_credit", "wb": "wb_no_credit"}.get(
+            self.cost_scope, "no_credit")
+        pts = []
+        for i in range(self._n):
+            b = self._flat_total.get(i) or {}
+            tip = self._tips[i]
+            if self.metric_key == "credits":
+                nc = int(b.get(credit_field) or 0)
+                if nc:
+                    tip += f" · {nc} 条无积分记录"
+            pts.append({"label": self._labels[i], "tip": tip,
+                        "value": float(self._metric_value(b) or 0.0)})
+        agg = self._agg()
+        usage = scoped_usage(agg, self.cost_scope)
+        value = {"cost": float(agg.get(COST_FIELDS[self.cost_scope], 0.0) or 0.0),
+                 "requests": usage["requests"], "tokens": usage["total"],
+                 "credits": usage["credit"]}[self.metric_key]
+        self.chart_total.setText(head_fmt(value))
+        minutes = max(1, self.bucket_ms // 60000)
+        self.chart_meta.setText(f"· 每 {minutes} 分钟区间 · 近 24 小时 · 已冻结")
+        self.chart_meta.setToolTip(
+            f"{window24_span_text(self.start_ms, self.end_ms)}（{self._n} 个 {minutes} 分钟区间，"
+            "左闭右开；悬停柱体可看具体分钟段）")
+        empty = "该窗口内暂无数据"
+        if value <= 0 and usage["requests"] > 0:
+            if self.metric_key == "cost":
+                empty = "该窗口内调用未产生折算费用（未定价 / 本地部署不计费）"
+            else:
+                empty = "该窗口内该指标为 0"
+        color, _ = METRIC_STYLE[self.metric_key]
+        self.chart._color = QColor(color)
+        self.chart.set_data(pts, tip_fmt=tip_fmt, empty=empty)
+
+    # ---- 表格
+    def _set_columns(self, heads: list[str], widths: list[int] | None = None,
+                     left_cols: int = 1):
+        if self.table.columnCount() == len(heads):
+            same = all(self.table.horizontalHeaderItem(i) is not None
+                       and self.table.horizontalHeaderItem(i).text() == heads[i]
+                       for i in range(len(heads)))
+            if same:
+                return
+        self.table.setColumnCount(len(heads))
+        self.table.setHorizontalHeaderLabels(heads)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Stretch)
+        for i in range(len(heads)):
+            item = self.table.horizontalHeaderItem(i)
+            if item is not None:
+                item.setTextAlignment((Qt.AlignLeft if i < left_cols else Qt.AlignRight)
+                                      | Qt.AlignVCenter)
+        if widths:
+            for i, w in enumerate(widths):
+                if w:
+                    hh.setSectionResizeMode(i, QHeaderView.Fixed)
+                    self.table.setColumnWidth(i, w)
+
+    def _render_tables(self):
+        if self.table_mode == "tasks":
+            self._render_tasks()
+        else:
+            self._render_slots()
+
+    def _render_slots(self):
+        snap = self.snap
+        scope = self.cost_scope
+        field = COST_FIELDS[scope]
+        minutes = max(1, self.bucket_ms // 60000)
+        unpriced_counts = window_unpriced_slot_counts(snap, scope)
+        rows = []
+        for idx in range(self._n - 1, -1, -1):
+            v = self._flat_total.get(idx) or {}
+            uv = scoped_usage(v, scope)
+            if uv["requests"] > 0 or (
+                    scope == "all"
+                    and (v.get("requests") or v.get("all_requests") or v.get("credit"))):
+                rows.append((idx, v, uv))
+        self.table_title.setText("分时区间明细")
+        self.table_hint.setText(
+            f"{len(rows)} 个有数据的 {minutes} 分钟区间 · 最新在前 · 共 {self._n} 个区间")
+        self._set_columns(self.SLOT_HEADS)
+        self.table.setRowCount(len(rows))
+        for i, (idx, v, uv) in enumerate(rows):
+            if scope == "api":
+                credit = "—"
+            elif uv["credit_records"]:
+                credit = f"{uv['credit']:,.1f}" + ("*" if uv["no_credit_records"] else "")
+            else:
+                credit = "—"
+            unpriced_requests = unpriced_counts.get(idx, 0)
+            local_n = local_requests(v) if scope == "all" else 0
+            unpriced_only = (unpriced_requests > 0
+                             and uv["requests"] - local_n <= unpriced_requests)
+            price_text = ("未定价" if unpriced_only
+                          else f"{float(v.get(field, 0.0) or 0.0):.4f}")
+            vals = [self._tips[idx], fmt_int(uv["requests"]), fmt_tokens(uv["prompt"]),
+                    fmt_tokens(uv["output"]), fmt_tokens(uv["total"]), credit, price_text]
+            for j, val in enumerate(vals):
+                item = self.table.item(i, j)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self.table.setItem(i, j, item)
+                item.setText(val)
+                item.setToolTip("")
+                item.setForeground(QColor(TEXT if j == 0 else
+                                          (VIOLET if j == 5 else
+                                           (ORANGE_2 if j == 6 else TEXT_2))))
+                item.setTextAlignment((Qt.AlignLeft if j == 0 else Qt.AlignRight)
+                                      | Qt.AlignVCenter)
+        self.table.empty_text = "该窗口内没有用量记录"
+
+    def _task_rows(self) -> list[dict]:
+        snap = self.snap
+        scope = self.cost_scope
+        mf = self.job.get("model_filter") or ""
+        slots = self._slot_pairs
+        keys = list(range(self._n))
+        out = []
+        if mf:
+            raw_by = ((getattr(snap, "model_hourly_by_session_day", None) or {}).get(mf) or {})
+            base_by_sid = {r["sid"]: r for r in snap.rows}
+            for sid, days in raw_by.items():
+                base = base_by_sid.get(sid)
+                if base is None:
+                    continue
+                raw_map = window_flat_slots(days)
+                if not raw_map:
+                    continue
+                raw = sum_model_buckets(raw_map, keys)
+                if not raw["all_requests"]:
+                    continue
+                agg = sum_model_buckets(view_buckets(raw_map), keys)
+                for f in ("wb_models", "wb_model_tokens", "api_models", "api_model_tokens"):
+                    counter = Counter()
+                    for k in keys:
+                        counter.update((raw_map.get(k) or {}).get(f) or {})
+                    agg[f] = counter
+                row = dict(base)
+                for k in ("requests", "prompt", "hit", "miss", "output", "total",
+                          "cost", "cost_wb", "cost_api", "tokens_wb", "tokens_api",
+                          "tokens_local"):
+                    row[k] = agg[k]
+                for k in ("all_requests", "all_tokens", "all_prompt", "all_hit",
+                          "all_miss", "all_output", "all_peak", "all_offpeak"):
+                    row[k] = agg.get(k, 0)
+                row["peak_requests"] = agg["peak"]
+                row["offpeak_requests"] = agg["offpeak"]
+                row["credit"] = agg["credit"]
+                row["credit_records"] = agg["credit_recs"]
+                row["no_credit_records"] = agg["no_credit"]
+                for k in core.SCOPED_USAGE_KEYS:
+                    row[k] = agg.get(k, 0)
+                for sc in ("wb", "api"):
+                    row[sc + "_models"] = Counter(agg.get(sc + "_models") or {})
+                    row[sc + "_model_tokens"] = Counter(agg.get(sc + "_model_tokens") or {})
+                all_req = raw["all_requests"]
+                # 模型视图采集（args.model_filter）会把未定价记录也计入通用 requests，
+                # 不能用 all_requests - requests 推断未定价数；改读会话行上按规范模型名留档的计数
+                unpriced_n = int((base.get("unpriced_canon") or {}).get(mf, 0) or 0)
+                if not unpriced_n:
+                    unpriced_n = sum(
+                        int(n or 0) for k, n in (base.get("unpriced") or {}).items()
+                        if k == mf or core.canonical_model(k) == mf)
+                unpriced_n = min(max(0, unpriced_n), all_req)
+                priced_req = max(0, all_req - unpriced_n)
+                row["models"] = Counter({mf: agg["requests"]})
+                row["all_models"] = Counter({mf: all_req})
+                row["model_tokens"] = Counter({mf: raw["all_tokens"]})
+                row["all_requests"] = all_req
+                row["all_tokens"] = raw["all_tokens"]
+                row["priced_requests"] = priced_req
+                row["unpriced"] = Counter({mf: unpriced_n}) if unpriced_n else Counter()
+                row["estimated"] = (Counter({mf: raw["estimated"]})
+                                    if raw["estimated"] else Counter())
+                subs = sub_model_stats_in_slots(snap, mf, sid, slots)
+                row["_subs"] = subs
+                row["sub_in_range"] = len(subs)
+                row["sub_requests"] = sum(int(a.get("requests") or 0) for a in subs)
+                row["sub_tokens"] = sum(int(a.get("total") or 0) for a in subs)
+                row["sub_cost"] = sum(float(a.get("cost") or 0.0) for a in subs)
+                row = apply_scope_view(row, scope)
+                row = apply_sub_scope_counts(row, scope)
+                if (row.get("all_requests") if scope == "all" else row.get("requests")):
+                    out.append(row)
+        else:
+            for base in snap.rows:
+                sid = base["sid"]
+                row = dict(base)
+                subs = sub_stats_in_slots(snap, sid, slots)
+                row["_subs"] = subs
+                row["sub_in_range"] = len(subs)
+                row["sub_requests"] = sum(int(a.get("all_requests") or 0) for a in subs)
+                row["sub_tokens"] = sum(int(a.get("all_tokens") or 0) for a in subs)
+                row["sub_cost"] = sum(float(a.get("cost") or 0.0) for a in subs)
+                row = apply_scope_view(row, scope)
+                row = apply_sub_scope_counts(row, scope)
+                if (row.get("all_requests") if scope == "all" else row.get("requests")):
+                    out.append(row)
+        field = COST_FIELDS[scope]
+        out.sort(key=lambda r: float(r.get(field, 0.0) or 0.0), reverse=True)
+        return out
+
+    def _render_tasks(self):
+        rows = self._task_rows()
+        scope = self.cost_scope
+        field = COST_FIELDS[scope]
+        self.table_title.setText("任务明细")
+        self.table_hint.setText(f"{len(rows)} 个任务 · 近 24 小时 {scope_label(scope)}")
+        self._set_columns(self.TASK_HEADS, self.TASK_WIDTHS)
+        self.table.setRowCount(len(rows))
+        for i, s in enumerate(rows):
+            rate = 100 * s["hit"] / s["prompt"] if s["prompt"] else 0.0
+            primary, others, items = model_info(s)
+            model_text = short_model(primary)
+            if len(items) > 1:
+                model_text += f" +{len(items) - 1}"
+            subs = int(s.get("sub_in_range", 0) or 0)
+            unbilled = is_unpriced_only(s)
+            row_cost = float(s.get(field, 0.0) or 0.0)
+            cost_text = "未定价" if unbilled else f"{row_cost:.4f}"
+            if s.get("credit_records"):
+                credit_text = f"{s['credit']:,.1f}"
+                if s.get("no_credit_records"):
+                    credit_text += "*"
+            else:
+                credit_text = "—"
+            vals = [str(i + 1), s.get("title") or s["sid"][:8], model_text,
+                    str(subs) if subs else "—", fmt_int(s["requests"]),
+                    fmt_tokens(s["prompt"]), f"{rate:.2f}%", fmt_tokens(s["output"]),
+                    fmt_tokens(s["total"]), credit_text, cost_text]
+            for j, val in enumerate(vals):
+                item = self.table.item(i, j)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self.table.setItem(i, j, item)
+                item.setText(val)
+                item.setToolTip("")
+                if j == 1:
+                    item.setForeground(QColor(TEXT))
+                    item.setToolTip(str(s.get("title") or ""))
+                elif j == 2:
+                    item.setForeground(QColor(ORANGE_2 if others else MUTED))
+                    item.setToolTip(model_tooltip(s))
+                elif j == 3:
+                    item.setForeground(QColor("#8FB6FF" if subs else MUTED))
+                    if subs:
+                        names = [a.get("title") or a.get("sid", "") for a in (s.get("_subs") or [])]
+                        item.setToolTip("\n".join(names[:8]) + ("\n…" if len(names) > 8 else ""))
+                    else:
+                        item.setToolTip("该窗口没有子 agent")
+                elif j == 9:
+                    item.setForeground(QColor(VIOLET))
+                elif j == 10:
+                    item.setForeground(QColor("#C08A4A" if unbilled else ORANGE_2))
+                    item.setToolTip("该任务在窗口内只用了未定价模型，不折算费用" if unbilled else "")
+                else:
+                    item.setForeground(QColor(TEXT_2))
+                if j >= 4:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                elif j == 3:
+                    item.setTextAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
+                else:
+                    item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table.empty_text = "该窗口内没有任务数据"
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        grip = getattr(self, "_grip", None)
+        if grip is not None:
+            grip.move(self.width() - 16, self.height() - 16)
+            grip.raise_()
+
+    def _notify_closed(self):
+        if not self._closed_sent:
+            self._closed_sent = True
+            self.closed.emit()
+
+    def _shutdown_loader(self):
+        """幂等停止后台统计线程：reject()（Esc）与 closeEvent() 都必须先走这里再销毁窗口。"""
+        self._closing = True
+        loader = self._loader
+        self._loader = None
+        if loader is None:
+            return
+        for sig, slot in ((loader.ready, self._on_loaded), (loader.failed, self._on_failed)):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        try:
+            if loader.isRunning() and not loader.wait(20000):
+                loader.setParent(None)
+                _RETIRED_TASKS.append(loader)
+        except Exception:
+            pass
+
+    def reject(self):
+        self._shutdown_loader()
+        self._notify_closed()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._shutdown_loader()
+        self._notify_closed()
+        super().closeEvent(event)
+
+
+def scope_label(scope: str) -> str:
+    return SCOPE_LABELS.get(scope, "全部调用")
+
+
 # ---------------------------------------------------------------- 主窗口
 METRICS = [("cost", "消费"), ("requests", "请求"), ("tokens", "Tokens"),
            ("credits", "积分")]
@@ -3373,7 +4900,13 @@ class MainWindow(QWidget):
         self.account_filter = ""   # ""=全部账号；否则为 sessions.user_id 或「未归属」哨兵
         self._pending_account = str(getattr(opts, "account", "") or "")
         self._account_labels: dict = {}
+        prefs = load_prefs()
+        self._account_aliases: dict = dict(prefs.get("aliases") or {})
+        self._account_avatars: dict = dict(prefs.get("avatars") or {})
+        self._alias_edit_uid = None
+        self._alias_edit_base = None   # 上次回填/保存后输入框的基线文本，用于识别未保存草稿
         self._round_no = 0
+        self._window24 = None
         self.range_key = getattr(opts, "range", "today") or "today"
         self.custom_start: date | None = None
         self.custom_end: date | None = None
@@ -3428,6 +4961,9 @@ class MainWindow(QWidget):
         lay.addLayout(self._build_status())
         outer.addWidget(content, 1)
 
+        self.settings = SettingsPopover(self)
+        self.settings.closed.connect(self._on_settings_closed)
+
         self._grip = QSizeGrip(self)
         self._grip.setFixedSize(16, 16)
         self._grip.setStyleSheet("background: transparent;")
@@ -3435,6 +4971,8 @@ class MainWindow(QWidget):
         self.ctx = self._make_ctx()
         self._account_labels = core.load_account_labels(self.ctx.root)
         self._sync_price_label()
+        self._sync_avatar()
+        self._sync_settings_panel()
         self.scanner = Scanner(self.ctx, opts.interval)
         self.scanner.ready.connect(self.on_snapshot)
         self.scanner.failed.connect(self._on_scan_failed)
@@ -3485,7 +5023,14 @@ class MainWindow(QWidget):
         self.live_text.setObjectName("liveText")
         pl.addWidget(self.live_text)
         lay.addWidget(self.live_pill)
-        lay.addSpacing(6)
+        lay.addSpacing(4)
+
+        self.avatar_btn = AvatarWidget(36, bar, clickable=True)
+        self.avatar_btn.setToolTip(
+            "账号与设置：切换账号 / 账号命名 / 头像 / 更新间隔 / 暂停 / 导出 / 计价范围 / 峰谷计价")
+        self.avatar_btn.clicked.connect(lambda *_: self.toggle_settings())
+        lay.addWidget(self.avatar_btn)
+        lay.addSpacing(4)
 
         self.pin_btn = QPushButton("置顶")
         self.pin_btn.setObjectName("toggle")
@@ -3521,23 +5066,74 @@ class MainWindow(QWidget):
         self._drag = None
 
     # ---------- 工具栏
+    # 工具栏卡片宽度低于该值时收起分组标签（防窄屏重叠）；读的是卡片实际尺寸，首启/隐藏后再显示也同步
+    FILTER_LABEL_MIN_W = 800
+
     def _build_toolbar(self):
         card = QFrame()
         card.setObjectName("card")
-        card.setFixedHeight(118)
+        card.setFixedHeight(88)
+        self.toolbar_card = card
         outer = QVBoxLayout(card)
-        outer.setContentsMargins(12, 8, 12, 8)
-        outer.setSpacing(6)
+        outer.setContentsMargins(14, 9, 14, 9)
+        outer.setSpacing(7)
 
+        # 第一行 · 时间范围：自然日预设 + 日期范围 + 「24 小时分时」子窗口入口 + 当前区间
         row1 = QHBoxLayout()
         row1.setSpacing(8)
         row1.addWidget(self._muted("时间维度"))
-        self.range_seg = Segmented(RANGES, self.range_key)
+        self.range_seg = Segmented(RANGES, self.range_key, tips=RANGE_TIPS)
         self.range_seg.changed.connect(self.on_range_changed)
         row1.addWidget(self.range_seg)
         self.range_btn = DateRangeButton()
         self.range_btn.clicked.connect(lambda *_: self.open_range_popup())
         row1.addWidget(self.range_btn)
+        self.window24_btn = QPushButton("24 小时分时")
+        self.window24_btn.setObjectName("entryBtn")
+        self.window24_btn.setCursor(Qt.PointingHandCursor)
+        self.window24_btn.setFixedHeight(30)
+        self.window24_btn.setToolTip(WINDOW24_TIP)
+        self.window24_btn.clicked.connect(lambda *_: self.open_window24())
+        row1.addWidget(self.window24_btn)
+        self.range_note = ElidedLabel("", MUTED, 11, QFont.Normal)
+        self.range_note.setObjectName("hint")
+        self.range_note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row1.addWidget(self.range_note, 1)
+        outer.addLayout(row1)
+
+        # 第二行 · 视图与操作：模型视图 / 搜索 / 排除 / 价格变化入口在左，更新定价与刷新在右；
+        # 账号、头像、更新间隔、暂停、导出、计价范围、峰谷计价收进右上角头像的设置面板
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self._filter_labels: list[QLabel] = [self._muted("模型视图")]
+        row2.addWidget(self._filter_labels[0])
+        self.model_box = ChevronCombo([MODEL_FILTER_ALL])
+        self.model_box.setFixedWidth(142)
+        self.model_box.setToolTip("查看全部模型汇总，或选择单个模型仅查看该模型的数据（KPI / 图表 / 任务表 / 详情 / 导出联动）")
+        self.model_box.currentTextChanged.connect(self.on_model_changed)
+        row2.addWidget(self.model_box)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索任务标题")
+        self.search.setFixedWidth(150)
+        self.search.setMinimumHeight(30)
+        pal = self.search.palette()
+        pal.setColor(QPalette.PlaceholderText, QColor(MUTED))
+        self.search.setPalette(pal)
+        self.search.textChanged.connect(lambda *_: self.redraw_table())
+        row2.addWidget(self.search)
+
+        self.exclude = QPushButton("排除本窗口")
+        self.exclude.setObjectName("toggle")
+        self.exclude.setCheckable(True)
+        self.exclude.setCursor(Qt.PointingHandCursor)
+        self.exclude.setToolTip("排除当前活跃的会话窗口（切换后重新扫描）")
+        self.exclude.clicked.connect(lambda *_: self.filters_changed())
+        row2.addWidget(self.exclude)
+        row2.addSpacing(2)
+        row2.addWidget(self._sep())
+        row2.addSpacing(2)
+
         self.trend_btn = QPushButton("价格变化")
         self.trend_btn.setObjectName("entryBtn")
         self.trend_btn.setCursor(Qt.PointingHandCursor)
@@ -3546,66 +5142,8 @@ class MainWindow(QWidget):
             "打开「价格变化」窗口：按日查看 100 积分折算金额（元/日 = 当日平台折算金额 ÷ 当日积分 × 100），"
             "支持自定义日期范围与多模型对比")
         self.trend_btn.clicked.connect(lambda *_: self.open_price_window())
-        row1.addWidget(self.trend_btn)
-        row1.addStretch(1)
-        self.range_note = QLabel("")
-        self.range_note.setObjectName("hint")
-        row1.addWidget(self.range_note)
-        outer.addLayout(row1)
-
-        # 第二行：全局视图筛选（模型 / 账号 / 计价与峰谷口径），全部为展开列表
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        row2.addWidget(self._muted("模型视图"))
-        self.model_box = ChevronCombo([MODEL_FILTER_ALL])
-        self.model_box.setFixedWidth(170)
-        self.model_box.setToolTip("查看全部模型汇总，或选择单个模型仅查看该模型的数据（KPI / 图表 / 任务表 / 详情 / 导出联动）")
-        self.model_box.currentTextChanged.connect(self.on_model_changed)
-        row2.addWidget(self.model_box)
-
-        row2.addWidget(self._muted("账号"))
-        self.account_box = ChevronCombo([ACCOUNT_ALL_TEXT])
-        self.account_box.setFixedWidth(190)
-        self.account_box.setMinimumHeight(30)
-        self.account_box.setCursor(Qt.PointingHandCursor)
-        self.account_box.setToolTip(
-            "切换账号（展开列表）：查看全部账号或单个账号；KPI / 主图 / 任务表 / 详情 / 价格变化 / 使用报告 / 导出同步联动")
-        self.account_box.currentIndexChanged.connect(self.on_account_changed)
-        row2.addWidget(self.account_box)
-
-        row2.addWidget(self._muted("计价范围"))
-        self.scope = ChevronCombo(["按模型动态计价", "未定价模型按 Flash 估算"])
-        self.scope.setFixedWidth(190)
-        self.scope.currentTextChanged.connect(lambda _: self.filters_changed())
-        row2.addWidget(self.scope)
-
-        row2.addWidget(self._muted("峰谷计价"))
-        self.peak = ChevronCombo(["按时间自动", "全部按高峰", "全部按闲时"])
-        self.peak.setFixedWidth(118)
-        self.peak.currentTextChanged.connect(lambda _: self.filters_changed())
-        row2.addWidget(self.peak)
+        row2.addWidget(self.trend_btn)
         row2.addStretch(1)
-        outer.addLayout(row2)
-
-        row3 = QHBoxLayout()
-        row3.setSpacing(8)
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索任务标题")
-        self.search.setFixedWidth(170)
-        self.search.setMinimumHeight(30)
-        pal = self.search.palette()
-        pal.setColor(QPalette.PlaceholderText, QColor(MUTED))
-        self.search.setPalette(pal)
-        self.search.textChanged.connect(lambda *_: self.redraw_table())
-        row3.addWidget(self.search)
-
-        self.exclude = QPushButton("排除本窗口")
-        self.exclude.setObjectName("toggle")
-        self.exclude.setCheckable(True)
-        self.exclude.setCursor(Qt.PointingHandCursor)
-        self.exclude.clicked.connect(lambda *_: self.filters_changed())
-        row3.addWidget(self.exclude)
-        row3.addStretch(1)
 
         self.price_btn = QPushButton("更新定价")
         self.price_btn.setObjectName("toggle")
@@ -3617,40 +5155,43 @@ class MainWindow(QWidget):
         if getattr(self.opts, "offline", False):
             self.price_btn.setEnabled(False)
             self.price_btn.setToolTip("离线模式：不联网更新定价，使用内置价表")
-        row3.addWidget(self.price_btn)
+        row2.addWidget(self.price_btn)
 
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_btn.setToolTip("立即重新扫描本地会话数据")
         self.refresh_btn.clicked.connect(lambda *_: self.scanner.nudge())
-        row3.addWidget(self.refresh_btn)
-
-        self.interval_box = ChevronCombo(["1s", "2s", "3s", "5s", "10s"])
-        self.interval_box.setFixedWidth(66)
-        self.interval_box.setToolTip("自动刷新间隔")
-        cur_iv = _coerce_interval(self.opts.interval)
-        cur = f"{int(cur_iv)}s" if cur_iv.is_integer() else "3s"
-        self.interval_box.setCurrentText(cur if cur in ("1s", "2s", "3s", "5s", "10s") else "3s")
-        self.interval_box.currentTextChanged.connect(lambda *_: self.interval_changed())
-        row3.addWidget(self.interval_box)
-
-        self.pause_btn = QPushButton("暂停")
-        self.pause_btn.setObjectName("toggle")
-        self.pause_btn.setCheckable(True)
-        self.pause_btn.setCursor(Qt.PointingHandCursor)
-        self.pause_btn.clicked.connect(lambda *_: self.toggle_pause())
-        row3.addWidget(self.pause_btn)
-
-        self.export_btn = QPushButton("导出")
-        self.export_btn.setObjectName("primary")
-        self.export_btn.setCursor(Qt.PointingHandCursor)
-        menu = QMenu(self.export_btn)
-        menu.addAction("导出当前范围 CSV（逐会话）", lambda: self.export("csv"))
-        menu.addAction("导出当前范围 JSON（含每日/分时）", lambda: self.export("json"))
-        self.export_btn.setMenu(menu)
-        row3.addWidget(self.export_btn)
-        outer.addLayout(row3)
+        row2.addWidget(self.refresh_btn)
+        outer.addLayout(row2)
+        card.installEventFilter(self)
         self._sync_range_controls()
         return card
+
+    def _sync_filter_labels(self):
+        """窄窗口下收起分组标签，保证控件始终完整可点、不重叠；以卡片实际宽度为准。"""
+        card = getattr(self, "toolbar_card", None)
+        labels = getattr(self, "_filter_labels", None)
+        if card is None or not labels:
+            return
+        show = card.width() >= self.FILTER_LABEL_MIN_W
+        for lab in labels:
+            hidden = lab.isHidden()
+            if show and hidden:
+                lab.setVisible(True)
+            elif not show and not hidden:
+                lab.setVisible(False)
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "toolbar_card", None) and event.type() in (
+                QEvent.Resize, QEvent.LayoutRequest, QEvent.Show):
+            self._sync_filter_labels()
+        return super().eventFilter(obj, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首启 / 隐藏期间改过尺寸：布局完成后再同步一次，避免沿用隐藏前的旧显隐状态
+        self._sync_filter_labels()
+        QTimer.singleShot(0, self._sync_filter_labels)
 
     def _muted(self, text: str) -> QLabel:
         lab = QLabel(text)
@@ -3845,10 +5386,10 @@ class MainWindow(QWidget):
         self.chart_total.setStyleSheet(
             f"color:{TEXT}; font-family:'{NUM}'; font-size:17px; font-weight:700;")
         head.addWidget(self.chart_total)
-        self.chart_meta = QLabel("")
+        # 元信息可能很长（24 小时窗口 + 账号 + 模型）：自绘省略号，完整文本放悬停提示
+        self.chart_meta = ElidedLabel("", MUTED, 11, QFont.Normal)
         self.chart_meta.setObjectName("cardMeta")
-        head.addWidget(self.chart_meta)
-        head.addStretch(1)
+        head.addWidget(self.chart_meta, 1)
         self.metric_seg = Segmented(METRICS, self.metric_key)
         self.metric_seg.changed.connect(self.on_metric_changed)
         head.addWidget(self.metric_seg)
@@ -4079,11 +5620,14 @@ class MainWindow(QWidget):
                          and not snap.daily_total and not snap.all_daily_by_session)
         if empty_all:
             self.range_note.setText("当前暂无用量数据")
+            self.range_note.setToolTip("当前暂无用量数据")
             self.range_btn.setToolTip("当前暂无用量数据\n点击打开日历选择任意日期范围")
         else:
             suffix = " · 按小时" if hourly_day else ""
-            self.range_note.setText(
-                f"当前区间 {s:%Y-%m-%d} → {e:%Y-%m-%d} · {days} 天{suffix}" if snap else "")
+            note = (f"当前区间 {s:%Y-%m-%d} → {e:%Y-%m-%d} · {days} 天{suffix}"
+                    if snap else "")
+            self.range_note.setText(note)
+            self.range_note.setToolTip(note)
             self.range_btn.setToolTip(
                 f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天{suffix}）\n"
                 "点击打开日历选择任意日期范围")
@@ -4439,11 +5983,12 @@ class MainWindow(QWidget):
             return ACCOUNT_ALL_TEXT
         if uid == core.UNASSIGNED_ACCOUNT:
             return ACCOUNT_UNASSIGNED_TEXT
-        return account_label(uid, self._account_labels)
+        return account_label(uid, self._account_labels, self._account_aliases)
 
     def _account_entries(self, snap) -> list[tuple[str, str, str]]:
         """账号下拉项：(键, 展示名, 提示)。全部账号固定首项；有标识账号按会话数排序。"""
         labels = self._account_labels or {}
+        aliases = self._account_aliases or {}
         row_counts: Counter = Counter()
         for r in snap.rows:
             row_counts[str(r.get("account") or "")] += 1
@@ -4453,9 +5998,10 @@ class MainWindow(QWidget):
                       key=lambda a: (-meta_counts.get(a, 0), -row_counts.get(a, 0), a))
         entries = [("", ACCOUNT_ALL_TEXT, f"全部账号（有标识账号 {len(real)} 个）")]
         for uid in real:
-            entries.append((uid, account_label(uid, labels),
+            entries.append((uid, account_label(uid, labels, aliases),
                             account_tooltip(uid, labels, row_counts.get(uid, 0),
-                                            meta_counts.get(uid, 0))))
+                                            meta_counts.get(uid, 0),
+                                            alias=str(aliases.get(uid) or ""))))
         if row_counts.get("") or meta_counts.get(""):
             entries.append((
                 core.UNASSIGNED_ACCOUNT, ACCOUNT_UNASSIGNED_TEXT,
@@ -4495,6 +6041,8 @@ class MainWindow(QWidget):
         if keys:
             box.setCurrentIndex(keys.index(self.account_filter))
         box.blockSignals(False)
+        self._sync_avatar()
+        self._sync_settings_panel()
 
     def _sync_account_controls(self):
         box = self.account_box
@@ -4504,6 +6052,230 @@ class MainWindow(QWidget):
                 box.setCurrentIndex(i)
                 break
         box.blockSignals(False)
+        self._sync_avatar()
+        self._sync_settings_panel()
+
+    # ---------- 头像 / 账号命名 / 设置面板
+    def _avatar_state(self, uid: str) -> tuple[QImage | None, str, int]:
+        """(头像图片, 首字母, 种子色序号)：优先账号头像，没有则取别名/昵称首字。"""
+        img = avatar_image_for(uid)
+        if uid:
+            name = str(self._account_aliases.get(uid)
+                       or (self._account_labels.get(uid) or {}).get("nickname") or "")
+            plain = _ALIAS_STRIP_RE.sub("", name).strip()
+            glyph = plain[:1] if plain else ("未" if uid == core.UNASSIGNED_ACCOUNT else uid[:1])
+        else:
+            glyph = "全"
+        seed = int(hashlib.sha1(account_key(uid).encode("utf-8")).hexdigest()[:8], 16)
+        return img, (glyph or "W").upper(), seed
+
+    def _sync_avatar(self):
+        btn = getattr(self, "avatar_btn", None)
+        if btn is None:
+            return
+        img, glyph, seed = self._avatar_state(self.account_filter)
+        btn.set_avatar(img, glyph, seed)
+        suffix = self._account_display(self.account_filter) if self.account_filter else ACCOUNT_ALL_TEXT
+        btn.setToolTip(
+            f"当前视图：{suffix}\n账号与设置：切换账号 / 账号命名 / 头像 / 更新间隔 / 暂停 / 导出 / 计价范围 / 峰谷计价")
+        panel = getattr(self, "settings", None)
+        if panel is not None:
+            panel.avatar.set_avatar(img, glyph, seed)
+            title = self._account_display(self.account_filter) if self.account_filter else ACCOUNT_ALL_TEXT
+            panel.acct_title.setText(title)
+            panel.acct_title.setToolTip(title)
+            if not self.account_filter:
+                sub = "全部账号汇总 · 切到具体账号可命名与换头像"
+            elif self.account_filter == core.UNASSIGNED_ACCOUNT:
+                sub = "未归属账号（无 user_id 的会话）"
+            else:
+                sub = f"账号 ID · {self.account_filter}"
+            panel.acct_sub.setText(sub)
+            panel.acct_sub.setToolTip(sub)
+
+    def _sync_settings_panel(self):
+        panel = getattr(self, "settings", None)
+        if panel is None:
+            return
+        uid = self.account_filter
+        editable = bool(uid) and uid != core.UNASSIGNED_ACCOUNT
+        panel.alias_edit.setEnabled(editable)
+        panel.alias_save.setEnabled(editable)
+        panel.change_avatar_btn.setEnabled(editable)
+        edit_uid = uid if editable else ""
+        saved = str(self._account_aliases.get(uid) or "") if editable else ""
+        # 自动刷新每几秒调用一次：内容偏离回填基线即视为未保存草稿（含失焦后未保存），
+        # 不能靠 textEdited/焦点判断——程序式 setText 不发射 textEdited，输入框也会失焦。
+        # 不变量：_account_aliases 只由 save_alias 修改且同步重置基线，故无草稿时基线 == saved。
+        same_account = getattr(self, "_alias_edit_uid", None) == edit_uid
+        base = getattr(self, "_alias_edit_base", None)
+        has_draft = same_account and base is not None and panel.alias_edit.text() != base
+        if not has_draft:
+            # 文本已一致时不能 setText：会清空选区/撤销栈并把光标移到末尾，打断正在选词的输入
+            if panel.alias_edit.text() != saved:
+                panel.alias_edit.setText(saved)
+            self._alias_edit_base = saved
+        self._alias_edit_uid = edit_uid
+        if editable:
+            panel.alias_edit.setPlaceholderText("给账号起个名字，例如：主号（留空保存恢复默认）")
+            panel.change_avatar_btn.setToolTip("更换头像：选择图片并裁剪为圆形头像（仅保存在本机）")
+        else:
+            panel.alias_edit.setPlaceholderText("先切换到具体账号，再为它命名")
+            panel.change_avatar_btn.setToolTip("先切换到具体账号，再为它更换头像")
+        n = max(0, panel.account_box.count() - 1)
+        panel.summary.setText(f"{n} 个账号" if n else "")
+
+    def _on_settings_closed(self):
+        # 关闭面板即丢弃草稿：重置基线，下次同步回填已保存值
+        self._alias_edit_base = None
+        self._alias_edit_uid = None
+        btn = getattr(self, "avatar_btn", None)
+        if btn is not None:
+            btn.update()
+
+    def toggle_settings(self):
+        panel = getattr(self, "settings", None)
+        if panel is None:
+            return
+        if panel.isVisible():
+            panel.close()
+            return
+        self._alias_edit_base = None
+        self._alias_edit_uid = None
+        self._sync_avatar()
+        self._sync_settings_panel()
+        btn = self.avatar_btn
+        panel.adjustSize()
+        anchor = btn.mapToGlobal(QPoint(btn.width(), btn.height() + 8))
+        scr = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        avail = scr.availableGeometry()
+        pw, ph = panel.width(), panel.height()
+        x = min(max(anchor.x() - pw + 8, avail.left() + 8),
+                max(avail.left() + 8, avail.right() - pw - 8))
+        y = anchor.y()
+        if y + ph > avail.bottom() - 8:
+            y = max(avail.top() + 8, btn.mapToGlobal(QPoint(0, 0)).y() - ph - 8)
+        panel.move(x, y)
+        panel.show()
+        panel.raise_()
+        panel.activateWindow()
+
+    def save_alias(self):
+        """保存当前账号的本地备注名（持久化到本机偏好，不改动数据源）。"""
+        uid = self.account_filter
+        panel = getattr(self, "settings", None)
+        if not uid or uid == core.UNASSIGNED_ACCOUNT:
+            self.toast("请先在设置面板里切换到具体账号，再为它命名")
+            return False
+        if panel is None:
+            return False
+        text = clean_alias(panel.alias_edit.text())
+        prefs = load_prefs()
+        aliases = prefs.setdefault("aliases", {})
+        if text:
+            aliases[uid] = text
+        else:
+            aliases.pop(uid, None)
+        if not save_prefs(prefs):
+            self.toast("保存账号名称失败：本地配置目录不可写")
+            return False
+        self._account_aliases = dict(aliases)
+        # 保存成功后按清洗/截断后的值重新回填（丢弃草稿基线）
+        self._alias_edit_base = None
+        if self.full_snap is not None:
+            self._sync_account_options(self.full_snap)
+        self._sync_avatar()
+        self._sync_settings_panel()
+        if self.last_snap is not None:
+            self._refresh_all()
+            self._refresh_details()
+            self._refresh_status_text(self.last_snap, self._round_no)
+        self.toast(f"已保存账号名称：{self._account_display(uid)}" if text
+                   else f"已恢复默认账号显示：{self._account_display(uid)}", 4000)
+        return True
+
+    def apply_avatar_image(self, image: QImage, uid: str | None = None) -> bool:
+        """保存圆形头像（供裁剪对话框与自动化测试共用）。"""
+        key_uid = self.account_filter if uid is None else uid
+        if not key_uid or key_uid == core.UNASSIGNED_ACCOUNT:
+            return False
+        if image is None or image.isNull():
+            return False
+        if not avatar_save(key_uid, image):
+            self.toast("头像保存失败：本地配置目录不可写")
+            return False
+        self._account_avatars = dict(load_prefs().get("avatars") or {})
+        self._sync_avatar()
+        self.toast("已更新当前账号头像（仅保存在本机）", 3500)
+        return True
+
+    def change_avatar(self):
+        uid = self.account_filter
+        if not uid or uid == core.UNASSIGNED_ACCOUNT:
+            self.toast("请先切换到具体账号，再更换头像")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择头像图片", "", "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if not path:
+            return
+        img = QImage(path)
+        if img.isNull():
+            QMessageBox.warning(self, "头像图片无法读取", "请选择 PNG / JPG / BMP / WEBP 图片。")
+            return
+        dlg = AvatarCropDialog(img, self)
+        if dlg.exec() == QDialog.Accepted and dlg.result_image() is not None:
+            self.apply_avatar_image(dlg.result_image(), uid)
+
+    # ---------- 近 24 小时分时子窗口（独立冻结，不影响主界面与其它窗口）
+    def _window24_job(self) -> dict:
+        a = copy.copy(self.ctx.args)
+        a.model_filter = self.model_filter
+        a.peak = {"按时间自动": "auto", "全部按高峰": "all",
+                  "全部按闲时": "off"}.get(self.peak.currentText(), "auto")
+        a.all_models = self.scope.currentText() == "未定价模型按 Flash 估算"
+        a.include_pro = False
+        a.csv = ""
+        a.json = ""
+        return {
+            "ctx": replace(self.ctx, args=a, since=None, until=None),
+            "account": self.account_filter,
+            "account_label": self._account_display(self.account_filter) if self.account_filter
+            else ACCOUNT_ALL_TEXT,
+            "model_filter": self.model_filter,
+            "cost_scope": self.cost_scope,
+            "estimate": bool(a.all_models),
+            "peak_label": self.peak.currentText(),
+        }
+
+    def open_window24(self):
+        if not self.last_snap:
+            self.toast("正在扫描本地会话，请稍后再打开 24 小时分时")
+            return None
+        win = self._window24
+        if win is not None:
+            try:
+                if win.isVisible():
+                    win.raise_()
+                    win.activateWindow()
+                    return win
+            except RuntimeError:
+                self._window24 = None
+        win = Window24h(self, self._window24_job())
+        win.closed.connect(lambda w=win: self._forget_window24(w))
+        self._window24 = win
+        scr = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        avail = scr.availableGeometry()
+        win.move(avail.left() + max(8, (avail.width() - win.width()) // 2),
+                 avail.top() + max(8, (avail.height() - win.height()) // 2))
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
+    def _forget_window24(self, win):
+        if self._window24 is win:
+            self._window24 = None
+        win.deleteLater()
 
     def on_account_changed(self, index: int = -1):
         if index is None or index < 0:
@@ -4745,6 +6517,7 @@ class MainWindow(QWidget):
         if self.cost_scope == "api" and self.metric_key == "credits":
             empty = "自付 API 不消耗积分，无积分消耗数据"
         self.chart_meta.setText(meta)
+        self.chart_meta.setToolTip(meta)
         color, _ = METRIC_STYLE[self.metric_key]
         self.chart._color = QColor(color)
         self.chart.set_data(pts, tip_fmt=tip_fmt, empty=empty)
@@ -4993,8 +6766,11 @@ class MainWindow(QWidget):
     def export(self, kind: str):
         if not self.last_snap:
             return
-        start, end = self._effective_range(self.last_snap)
-        tag = f"{start:%Y%m%d}-{end:%Y%m%d}_" if self.range_key != "all" else ""
+        if self.range_key == "all":
+            tag = ""
+        else:
+            start, end = self._effective_range(self.last_snap)
+            tag = f"{start:%Y%m%d}-{end:%Y%m%d}_"
         path, _ = QFileDialog.getSaveFileName(
             self, "导出当前范围数据",
             f"token_cost_{tag}{datetime.now().strftime('%Y%m%d_%H%M%S')}.{kind}",
@@ -5003,6 +6779,13 @@ class MainWindow(QWidget):
         if not path:
             return
         self.export_async(kind, path)
+
+    def _export_window(self, snap):
+        """导出与提示共用的范围：(since, until, hour_start_ms, hour_end_ms, 提示文本)。"""
+        if self.range_key == "all":
+            return None, None, None, None, "全部"
+        since, until = self._effective_range(snap)
+        return since, until, None, None, f"{since:%Y-%m-%d} → {until:%Y-%m-%d}"
 
     def export_async(self, kind: str, path: str):
         """菜单导出：重采集与写文件放后台线程，避免大数据目录冻结界面。"""
@@ -5018,10 +6801,9 @@ class MainWindow(QWidget):
         a.json = path if kind == "json" else ""
         a.model_filter = model_filter
         a.account = acct
-        since = until = None
-        if self.range_key != "all":
-            since, until = self._effective_range(snap)
-        export_ctx = replace(self.ctx, args=a, since=since, until=until)
+        since, until, hs, he, span0 = self._export_window(snap)
+        export_ctx = replace(self.ctx, args=a, since=since, until=until,
+                             hour_start_ms=hs, hour_end_ms=he)
 
         def work():
             filtered = core.project_account_snapshot(core.collect(export_ctx), a.account)
@@ -5031,7 +6813,7 @@ class MainWindow(QWidget):
             if any(m.startswith("[错误]") for m in msgs):
                 QMessageBox.critical(self, "导出失败", "\n".join(msgs))
                 return
-            span = f"{since:%Y-%m-%d} → {until:%Y-%m-%d}" if since and until else "全部"
+            span = span0
             if acct_label:
                 span += f" · {acct_label}"
             if model_filter:
@@ -5051,16 +6833,15 @@ class MainWindow(QWidget):
         a.json = path if kind == "json" else ""
         a.model_filter = self.model_filter
         a.account = self.account_filter
-        since = until = None
-        if self.range_key != "all":
-            since, until = self._effective_range(snap)
-        export_ctx = replace(self.ctx, args=a, since=since, until=until)
+        since, until, hs, he, span0 = self._export_window(snap)
+        export_ctx = replace(self.ctx, args=a, since=since, until=until,
+                             hour_start_ms=hs, hour_end_ms=he)
         filtered = core.project_account_snapshot(core.collect(export_ctx), a.account)
         msgs = core.export_files(export_ctx, filtered, quiet=True)
         if any(m.startswith("[错误]") for m in msgs):
             QMessageBox.critical(self, "导出失败", "\n".join(msgs))
         else:
-            span = f"{since:%Y-%m-%d} → {until:%Y-%m-%d}" if since and until else "全部"
+            span = span0
             if self.account_filter:
                 span += f" · {self._account_display(self.account_filter)}"
             if self.model_filter:
@@ -5080,6 +6861,7 @@ class MainWindow(QWidget):
         super().resizeEvent(event)
         self._grip.move(self.width() - 16, self.height() - 16)
         self._grip.raise_()
+        self._sync_filter_labels()
 
     def closeEvent(self, event):
         self._closing = True
@@ -5121,6 +6903,18 @@ class MainWindow(QWidget):
                 pw.close()
         except Exception:
             self._price_window = None
+        try:
+            if getattr(self, "settings", None) is not None:
+                self.settings.close()
+        except Exception:
+            pass
+        try:
+            w24 = getattr(self, "_window24", None)
+            if w24 is not None:
+                self._window24 = None
+                w24.close()
+        except Exception:
+            self._window24 = None
         for d in list(self.details.values()):
             try:
                 d.close()
@@ -5194,13 +6988,16 @@ class DetailWindow(QDialog):
         self.range_btn = DateRangeButton()
         self.range_btn.clicked.connect(lambda *_: self.open_range_popup())
         row.addWidget(self.range_btn)
+        # 24 小时等长区间说明只留短标识（完整窗口放悬停提示），把宽度让给会话标签
         self.range_meta = QLabel("")
         self.range_meta.setObjectName("hint")
         row.addWidget(self.range_meta)
-        row.addStretch(1)
-        self.session_label = QLabel(f"会话 ID · {sid[:8]}…{sid[-4:]}")
+        # 账号昵称 + 会话 ID 可能超出窄窗口：自绘省略号并右对齐，完整文本放悬停提示
+        self.session_label = ElidedLabel(f"会话 ID · {sid[:8]}…{sid[-4:]}", MUTED, 11, QFont.Normal)
         self.session_label.setObjectName("hint")
-        row.addWidget(self.session_label)
+        self.session_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.session_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row.addWidget(self.session_label, 1)
         lay.addLayout(row)
 
         krow = QHBoxLayout()
@@ -5550,8 +7347,8 @@ class DetailWindow(QDialog):
 
     def _source(self):
         snap = self.snap
-        day = self._hourly_day()
         mf = self._model()
+        day = self._hourly_day()
         if day:
             if mf:
                 days_map = ((getattr(snap, "model_hourly_by_session_day", None) or {})
@@ -5587,8 +7384,9 @@ class DetailWindow(QDialog):
         scope = getattr(self.owner, "cost_scope", "all")
         unpriced_model = False
         row_info = next((x for x in self.snap.rows if x["sid"] == self.sid), None)
-        self.session_label.setText(self._session_label_text(row_info))
-        self.session_label.setToolTip(self._session_label_text(row_info))
+        session_text = self._session_label_text(row_info)
+        self.session_label.setText(session_text)
+        self.session_label.setToolTip(session_text)
         raw_unpriced = set((row_info or {}).get("unpriced") or {})
         if mf:
             raw_buckets = buckets
@@ -5669,6 +7467,7 @@ class DetailWindow(QDialog):
         else:
             meta = f"· {CHART_UNIT_TEXT[unit]} · {unit_span_text(unit, len(keys), ngroups)}"
         self.range_meta.setText(meta)
+        self.range_meta.setToolTip(meta)
         empty = "该时间范围内没有这个任务的用量"
         short_empty = empty
         cost_zero = not any(float(p["value"]) > 0 for p in cost_pts)
@@ -5734,8 +7533,7 @@ class DetailWindow(QDialog):
         if self.mode == "agents" and shown:
             self._fill_agents(shown)
         else:
-            self._fill_daily(buckets, keys, hourly, day_iso, counts, all_sid_map,
-                             unpriced)
+            self._fill_daily(buckets, keys, hourly, day_iso, counts, all_sid_map, unpriced)
 
         if shown:
             sub_req = sum(int(a["requests"] or 0) for a in shown)
@@ -5761,10 +7559,12 @@ class DetailWindow(QDialog):
             # 会话已不在当前视图：只显示会话 ID，不把未知状态误标成「未归属账号」
             return base
         uid = str(row_info.get("account") or "")
+        owner = getattr(self, "owner", None)
         if not uid:
             acct = ACCOUNT_UNASSIGNED_TEXT
         else:
-            acct = account_label(uid, getattr(self.owner, "_account_labels", {}) or {})
+            acct = account_label(uid, getattr(owner, "_account_labels", {}) or {},
+                                 getattr(owner, "_account_aliases", {}) or {})
         return f"{acct} · {base}"
 
     def _on_mode(self, key: str):
@@ -5781,8 +7581,8 @@ class DetailWindow(QDialog):
         toks: Counter = Counter()
         for by_session in source.values():
             days = (by_session or {}).get(self.sid) or {}
-            slots = (days.get(day_iso) or {}) if hourly else days
-            for key, bucket in slots.items():
+            hour_slots = (days.get(day_iso) or {}) if hourly else days
+            for key, bucket in hour_slots.items():
                 if key not in wanted:
                     continue
                 counts.update(bucket.get(scope + "_models") or {})
@@ -5799,15 +7599,19 @@ class DetailWindow(QDialog):
                   if hourly else
                   (getattr(self.snap, "model_daily_by_session", None) or {}))
         counts = {}
+
+        def add(key, bucket):
+            for p in prefixes:
+                for name, n in (bucket.get(p + "_models") or {}).items():
+                    # 模型视图传入的未定价集合是规范模型名，而分口径计数键是原始模型名
+                    if name in unpriced_models or core.canonical_model(name) in unpriced_models:
+                        counts[key] = counts.get(key, 0) + n
+
         for by_session in source.values():
             days = (by_session or {}).get(self.sid) or {}
-            slots = (days.get(day_iso) or {}) if hourly else days
-            for key, bucket in slots.items():
-                for p in prefixes:
-                    for name, n in (bucket.get(p + "_models") or {}).items():
-                        # 模型视图传入的未定价集合是规范模型名，而分口径计数键是原始模型名
-                        if name in unpriced_models or core.canonical_model(name) in unpriced_models:
-                            counts[key] = counts.get(key, 0) + n
+            hour_slots = (days.get(day_iso) or {}) if hourly else days
+            for key, bucket in hour_slots.items():
+                add(key, bucket)
         return counts
 
     def _fill_daily(self, buckets, keys, hourly, day_iso, counts=None, all_buckets=None,
@@ -6064,7 +7868,8 @@ class PriceChangeWindow(QDialog):
         lab = QLabel("时间维度")
         lab.setObjectName("hint")
         ctl.addWidget(lab)
-        self.range_seg = Segmented(RANGES, self.range_key)
+        # 价格变化是「元/日」口径，只提供自然日预设（不列 24 小时）
+        self.range_seg = Segmented(DAY_RANGES, self.range_key)
         self.range_seg.changed.connect(self._on_range)
         ctl.addWidget(self.range_seg)
         self.range_btn = DateRangeButton()
@@ -6713,7 +8518,7 @@ class PriceChangeWindow(QDialog):
         today = date.fromisoformat(self.snap.today) if self.snap else datetime.now(core.CN_TZ).date()
         if self.range_key == "custom" and self.custom_start and self.custom_end:
             return self.custom_start, self.custom_end
-        if self.range_key not in {k for k, _ in RANGES}:
+        if self.range_key not in {k for k, _ in DAY_RANGES}:
             return today, today
         days = sorted(self.snap.daily_total) if self.snap else []
         earliest = date.fromisoformat(days[0]) if days else None
@@ -7472,7 +9277,17 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--shot-detail", default="", help="调试：截图详情窗口后退出")
     ap.add_argument("--shot-price", default="", help="调试：截图价格变化窗口后退出")
     ap.add_argument("--shot-report", default="", help="调试：按默认区间生成使用报告并截图后退出")
+    ap.add_argument("--shot-24h", default="", help="调试：截图「近 24 小时分时」子窗口后退出")
+    ap.add_argument("--shot-settings", default="", help="调试：截图头像设置面板后退出")
     return ap
+
+
+def _shot_grab(widget: QWidget):
+    """截图前先落地排队的布局请求：首轮数据到达后卡片宽度与数值标签高度要等 LayoutRequest
+    处理完才稳定，直接 grab 会抓到数值被裁切的中间态（--account 预选 + --shot 曾稳定复现）。"""
+    for _ in range(3):
+        QCoreApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+    return widget.grab()
 
 
 def main() -> int:
@@ -7532,7 +9347,8 @@ def main() -> int:
 
     pending = [name for name, enabled in (
         ("shot", opts.shot), ("shot_detail", opts.shot_detail),
-        ("shot_price", opts.shot_price), ("shot_report", opts.shot_report)) if enabled]
+        ("shot_price", opts.shot_price), ("shot_report", opts.shot_report),
+        ("shot_24h", opts.shot_24h), ("shot_settings", opts.shot_settings)) if enabled]
     state = {"failed": False, "pending": pending}
 
     def finish(name: str, ok: bool = True, message: str = ""):
@@ -7588,7 +9404,7 @@ def main() -> int:
 
     if opts.shot:
         def grab_main():
-            if win.grab().save(opts.shot):
+            if _shot_grab(win).save(opts.shot):
                 finish("shot")
             else:
                 finish("shot", False, f"主窗口截图保存失败: {opts.shot}")
@@ -7601,7 +9417,7 @@ def main() -> int:
             dlg = next(iter(win.details.values()), None)
             if dlg is None:
                 raise RuntimeError("没有可截图的详情窗口")
-            if dlg.grab().save(opts.shot_detail):
+            if _shot_grab(dlg).save(opts.shot_detail):
                 finish("shot_detail")
             else:
                 finish("shot_detail", False, f"详情窗口截图保存失败: {opts.shot_detail}")
@@ -7616,7 +9432,7 @@ def main() -> int:
                 raise RuntimeError("价格窗口未打开")
 
             def grab():
-                if pw.grab().save(opts.shot_price):
+                if _shot_grab(pw).save(opts.shot_price):
                     finish("shot_price")
                 else:
                     finish("shot_price", False, f"价格窗口截图保存失败: {opts.shot_price}")
@@ -7638,7 +9454,7 @@ def main() -> int:
                 raise RuntimeError("使用报告未生成（当前区间可能没有数据）")
 
             def grab():
-                if rw.grab().save(opts.shot_report):
+                if _shot_grab(rw).save(opts.shot_report):
                     finish("shot_report")
                 else:
                     finish("shot_report", False, f"使用报告截图保存失败: {opts.shot_report}")
@@ -7646,6 +9462,41 @@ def main() -> int:
             poll(lambda: rw.isVisible(), grab, "使用报告截图")
 
         poll(lambda: win.last_snap is not None, open_report_and_grab, "使用报告截图")
+
+    if opts.shot_24h:
+        def open_24h_and_grab():
+            w24 = win.open_window24()
+            if w24 is None:
+                raise RuntimeError("24 小时分时子窗口未打开")
+
+            def grab24():
+                if _shot_grab(w24).save(opts.shot_24h):
+                    finish("shot_24h")
+                else:
+                    finish("shot_24h", False, f"24 小时分时窗口截图保存失败: {opts.shot_24h}")
+
+            poll(lambda: w24.snap is not None and w24.isVisible(), grab24, "24 小时分时窗口截图")
+
+        poll(lambda: win.last_snap is not None, open_24h_and_grab, "24 小时分时窗口截图")
+
+    if opts.shot_settings:
+        def open_settings_and_grab():
+            # 同步显示并立即抓图：设置面板是 Qt.Popup，若先等待下一拍轮询，
+            # 其它 --shot-* 回调可能激活别的窗口而把它自动关闭，导致组合截图超时
+            win.activateWindow()
+            win.raise_()
+            win.toggle_settings()
+            panel = win.settings
+            ok = (panel.isVisible() and panel.height() > 50
+                  and _shot_grab(panel).save(opts.shot_settings))
+            panel.close()
+            if ok:
+                finish("shot_settings")
+            else:
+                finish("shot_settings", False,
+                       f"设置面板截图保存失败: {opts.shot_settings}")
+
+        poll(lambda: win.last_snap is not None, open_settings_and_grab, "设置面板截图")
 
     rc = app.exec()
     # 事件循环退出后同步关闭主窗口，确保扫描/导出线程停止后再返回，避免进程退出时 QThread 仍运行

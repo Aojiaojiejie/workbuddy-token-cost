@@ -48,7 +48,10 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "5.9.0"
+VERSION = "6.0.0"
+# 近 24 小时分时子窗口：窗口长度与区间桶宽（5 分钟 → 288 个时段，精确到具体分钟区间）
+WINDOW24_SPAN_MS = 24 * 3600 * 1000
+WINDOW24_BUCKET_MS = 5 * 60 * 1000
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
 # 腾讯混元页面解压后约 4.8 MB；上限挡住异常超大响应，同时容纳该页
@@ -952,6 +955,19 @@ def parse_holidays(text: str) -> set[str]:
     return out
 
 
+def hour_window_bounds_text(start_ms, end_ms) -> tuple[str, str]:
+    """整点小时窗口的展示文本（YYYY-MM-DD HH:MM）；缺失或非有限值时给出占位。"""
+    def fmt(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return None
+        try:
+            return datetime.fromtimestamp(v / 1000, CN_TZ).strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return None
+
+    return fmt(start_ms) or "最早", fmt(end_ms) or "最新"
+
+
 def fmt_credit(stat: dict) -> str:
     """表格里的积分：没有积分记录的会话显示为短横线。"""
     if not stat.get("credit_records"):
@@ -1016,7 +1032,7 @@ def new_stat(sid: str) -> dict:
         "tokens_wb": 0, "tokens_api": 0, "tokens_local": 0,
         "credit": 0.0, "credit_records": 0, "no_credit_records": 0,
         "peak_requests": 0, "offpeak_requests": 0,
-        "unpriced": Counter(), "estimated": Counter(),
+        "unpriced": Counter(), "unpriced_canon": Counter(), "estimated": Counter(),
         "first_ts": None, "last_ts": None,
         "subagents": 0, "sub_requests": 0, "sub_tokens": 0, "sub_cost": 0.0,
     }
@@ -1083,6 +1099,8 @@ class Snapshot:
     subagents: dict = field(default_factory=dict)
     # sid -> 子 agent id -> 日期 -> 当日用量，用于按任意日期范围准确聚合子 agent
     sub_daily: dict = field(default_factory=dict)
+    # sid -> 子 agent id -> 日期 -> 小时 -> 桶：供 GUI「24 小时」跨日整点窗口准确统计子 agent
+    sub_hourly: dict = field(default_factory=dict)
     sub_files: int = 0
     # 含全部模型（未计费/未定价均收录）的按日/按小时留档：sid -> day/hour -> {requests, tokens, models}
     all_daily_by_session: dict = field(default_factory=dict)
@@ -1095,6 +1113,8 @@ class Snapshot:
     model_hourly_by_session_day: dict = field(default_factory=dict)
     # 单模型下的子 agent 按日留档：模型 -> sid -> 子 agent 文件 stem -> 日期 -> new_sub_day 桶
     sub_model_daily: dict = field(default_factory=dict)
+    # 单模型子 agent 小时留档：模型 -> sid -> 子 agent 文件 stem -> 日期 -> 小时 -> 桶
+    sub_model_hourly: dict = field(default_factory=dict)
     # 每日活动边界：日期 -> {first_ts, last_ts, requests, tokens}（全部记录，含未定价/本地），
     # 供「使用报告」计算单日使用跨度、最早/最晚请求、连续使用天数等时间维度统计
     day_bounds: dict = field(default_factory=dict)
@@ -1106,6 +1126,12 @@ class Snapshot:
     read_errors_by_account: dict = field(default_factory=dict)
     # 本次扫描读取失败（非文件不存在）的 sid：GUI 清理详情窗口时跳过，避免瞬时 IO 错误误关窗口
     read_error_sids: set = field(default_factory=set)
+    # 细粒度时间窗口（24 小时分时子窗口）：非 0 时各「小时」留档的键是相对 slot_origin_ms 的
+    # 槽位序号（ts - origin // slot_bucket_ms），而不是 0–23 的整点小时；窗口外的记录已在采集前剔除
+    window_start_ms: int = 0
+    window_end_ms: int = 0
+    slot_origin_ms: int = 0
+    slot_bucket_ms: int = 0
 
 
 @dataclass
@@ -1123,6 +1149,22 @@ class Context:
     until: date | None
     holidays: set[str]
     endpoints: dict = field(default_factory=dict)
+    # 整点小时窗口（毫秒，左闭右开）：GUI「24 小时」导出时与界面窗口逐条对齐；None=不限制
+    hour_start_ms: int | None = None
+    hour_end_ms: int | None = None
+    # 细粒度槽位归档（24 小时分时子窗口）：必须与 hour_start_ms/hour_end_ms 同时设置
+    slot_bucket_ms: int | None = None
+    slot_origin_ms: int | None = None
+
+
+def window24_bounds_ms(now: datetime | None = None) -> tuple[int, int, int]:
+    """近 24 小时分时窗口边界 (start_ms, end_ms, bucket_ms)：整分钟对齐、左闭右开。
+
+    窗口为 [end - 24h, end)，end 取调用时刻所在整分钟；288 个 5 分钟桶恰好铺满 24 小时。
+    """
+    anchor = (now or datetime.now(CN_TZ)).replace(second=0, microsecond=0)
+    end = int(anchor.timestamp() * 1000)
+    return end - WINDOW24_SPAN_MS, end, WINDOW24_BUCKET_MS
 
 
 # 账号投影：rows 的 account 来自 sessions.user_id；空串表示无账号标识（旧库/未归属）
@@ -1185,7 +1227,7 @@ def _accumulate_total(total: dict, row: dict) -> None:
     for prefix in ("wb", "api"):
         total[f"{prefix}_models"].update(row.get(f"{prefix}_models") or {})
         total[f"{prefix}_model_tokens"].update(row.get(f"{prefix}_model_tokens") or {})
-    for k in ("models", "all_models", "model_tokens", "unpriced", "estimated"):
+    for k in ("models", "all_models", "model_tokens", "unpriced", "unpriced_canon", "estimated"):
         total[k].update(row.get(k) or {})
 
 
@@ -1223,6 +1265,7 @@ def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
     hourly_by_session_day = only_sids(snap.hourly_by_session_day)
     all_hourly_by_session_day = only_sids(snap.all_hourly_by_session_day)
     sub_daily = only_sids(snap.sub_daily)
+    sub_hourly = only_sids(snap.sub_hourly)
     subagents = only_sids(snap.subagents)
     model_daily_by_session = {}
     for model, per in (snap.model_daily_by_session or {}).items():
@@ -1239,6 +1282,11 @@ def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
         narrowed = only_sids(per)
         if narrowed:
             sub_model_daily[model] = narrowed
+    sub_model_hourly = {}
+    for model, per in (snap.sub_model_hourly or {}).items():
+        narrowed = only_sids(per)
+        if narrowed:
+            sub_model_hourly[model] = narrowed
 
     daily_total = _sum_days(daily_by_session)
     hourly_total_by_day = _sum_day_hours(hourly_by_session_day)
@@ -1298,7 +1346,7 @@ def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
         today=today, hourly_total=hourly_total, hourly_by_session=hourly_by_session,
         hourly_total_by_day=hourly_total_by_day,
         hourly_by_session_day=hourly_by_session_day,
-        subagents=subagents, sub_daily=sub_daily, sub_files=sub_files,
+        subagents=subagents, sub_daily=sub_daily, sub_hourly=sub_hourly, sub_files=sub_files,
         all_daily_by_session=all_daily_by_session,
         all_hourly_by_session=all_hourly_by_session,
         all_hourly_by_session_day=all_hourly_by_session_day,
@@ -1306,7 +1354,7 @@ def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
         model_daily_by_session=model_daily_by_session,
         model_hourly_by_day=model_hourly_by_day,
         model_hourly_by_session_day=model_hourly_by_session_day,
-        sub_model_daily=sub_model_daily, day_bounds=day_bounds,
+        sub_model_daily=sub_model_daily, sub_model_hourly=sub_model_hourly, day_bounds=day_bounds,
         account=account,
         day_bounds_by_session={sid: _clone_tree(bounds_by_sid[sid])
                                for sid in sids if sid in bounds_by_sid},
@@ -1314,6 +1362,10 @@ def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
         sub_files_by_account={target: sub_files},
         read_errors_by_account={target: read_errors},
         read_error_sids=set(snap.read_error_sids or ()),
+        window_start_ms=int(getattr(snap, "window_start_ms", 0) or 0),
+        window_end_ms=int(getattr(snap, "window_end_ms", 0) or 0),
+        slot_origin_ms=int(getattr(snap, "slot_origin_ms", 0) or 0),
+        slot_bucket_ms=int(getattr(snap, "slot_bucket_ms", 0) or 0),
     )
 
 
@@ -1617,11 +1669,13 @@ def collect(ctx: Context) -> Snapshot:
     all_daily: dict[str, dict] = {}
     all_hourly_by_session_day: dict[str, dict[str, dict[int, dict]]] = {}
     sub_daily: dict[str, dict] = {}
+    sub_hourly: dict[str, dict] = {}
     model_daily: dict[str, dict[str, dict]] = {}
     model_daily_by_session: dict[str, dict[str, dict[str, dict]]] = {}
     model_hourly_by_day: dict[str, dict[str, dict[int, dict]]] = {}
     model_hourly_by_session_day: dict[str, dict[str, dict[str, dict[int, dict]]]] = {}
     sub_model_daily: dict[str, dict[str, dict[str, dict]]] = {}
+    sub_model_hourly: dict[str, dict[str, dict[str, dict]]] = {}
     day_bounds: dict[str, dict] = {}
     day_bounds_by_session: dict[str, dict[str, dict]] = {}
     today = datetime.now(CN_TZ).date().isoformat()
@@ -1630,6 +1684,12 @@ def collect(ctx: Context) -> Snapshot:
     book = ctx.price_book
     endpoints = ctx.endpoints
     model_filter = canonical_model(str(getattr(args, "model_filter", "") or ""))
+    slot_ms = ctx.slot_bucket_ms
+    slot_origin = ctx.slot_origin_ms
+    fine = (isinstance(slot_ms, int) and not isinstance(slot_ms, bool) and slot_ms > 0
+            and isinstance(slot_origin, int) and not isinstance(slot_origin, bool))
+    if fine and (ctx.hour_start_ms is None or ctx.hour_end_ms is None):
+        raise ValueError("slot_bucket_ms 需要同时提供 hour_start_ms / hour_end_ms 窗口边界")
 
     def hour_slot(day_map: dict, key: str, hour: int, factory) -> dict:
         slots = day_map.get(key)
@@ -1730,7 +1790,8 @@ def collect(ctx: Context) -> Snapshot:
             bucket["credit_recs"] += 1
 
     def apply(records, targets, sid: str, seen: set,
-              sub_days: dict | None = None, m_sub: dict | None = None) -> None:
+              sub_days: dict | None = None, m_sub: dict | None = None,
+              sub_hours: dict | None = None, m_sub_hours: dict | None = None) -> None:
         nonlocal usage_records
         fallback = book.get("deepseek-flash") or BUILTIN_PRICE_BOOK["deepseek-flash"]
         for (model_raw, p_tok, hit, miss, out_tok, ts, mid, credit,
@@ -1740,7 +1801,9 @@ def collect(ctx: Context) -> Snapshot:
             if ts is not None:
                 dt = datetime.fromtimestamp(ts / 1000, CN_TZ)
                 day = dt.date().isoformat()
-                hour = dt.hour
+                # 细粒度窗口把「小时」留档的键换成相对窗口起点的槽位序号（0..287），
+                # 其它日/模型/子 agent 小时桶代码原样复用；day 仍是真实自然日
+                hour = int((ts - slot_origin) // slot_ms) if fine else dt.hour
             else:
                 day = None
                 hour = None
@@ -1751,6 +1814,14 @@ def collect(ctx: Context) -> Snapshot:
                 if ctx.since and d0 < ctx.since:
                     continue
                 if ctx.until and d0 > ctx.until:
+                    continue
+            # 整点小时窗口（24 小时导出）：无时间戳的记录无法定位到小时桶，直接排除
+            if ctx.hour_start_ms is not None or ctx.hour_end_ms is not None:
+                if ts is None:
+                    continue
+                if ctx.hour_start_ms is not None and ts < ctx.hour_start_ms:
+                    continue
+                if ctx.hour_end_ms is not None and ts >= ctx.hour_end_ms:
                     continue
             # 模型视图导出：在占用 messageId 之前筛掉其他模型，避免挤掉同 id 记录
             mode, canonical = classify_model(model_raw, rmid, endpoints)
@@ -1882,14 +1953,25 @@ def collect(ctx: Context) -> Snapshot:
                 sdb["tokens"] += tokens
             sd = None
             msd = None
+            sub_h = None
+            msub_h = None
             if sub_days is not None and day:
                 sd = sub_days.setdefault(day, new_sub_day())
                 sub_add_all(sd, model_raw, p_tok, hit, miss, out_tok, tokens,
                             tok_key, credit, platform, peak)
+                if hour is not None and sub_hours is not None:
+                    sub_h = hour_slot(sub_hours, day, hour, new_sub_day)
+                    sub_add_all(sub_h, model_raw, p_tok, hit, miss, out_tok, tokens,
+                                tok_key, credit, platform, peak)
                 if m_sub is not None:
                     msd = m_sub.setdefault(canonical, {}).setdefault(day, new_sub_day())
                     sub_add_all(msd, model_raw, p_tok, hit, miss, out_tok, tokens,
                                 tok_key, credit, platform, peak)
+                    if hour is not None and m_sub_hours is not None:
+                        msub_h = hour_slot(m_sub_hours.setdefault(canonical, {}),
+                                           day, hour, new_sub_day)
+                        sub_add_all(msub_h, model_raw, p_tok, hit, miss, out_tok, tokens,
+                                    tok_key, credit, platform, peak)
             for st in targets:
                 st["all_requests"] += 1
                 st["all_tokens"] += tokens
@@ -1921,6 +2003,9 @@ def collect(ctx: Context) -> Snapshot:
                     prefix = {"platform": "wb", "self_api": "api"}.get(mode)
                     for st in targets:
                         st["unpriced"][model_raw] += 1
+                        # 规范模型名（custom-local 取端点 id、平台取别名归一）单独留档：
+                        # 模型小时留档键是规范名，按槽位/单模型展示未定价时必须按它匹配
+                        st["unpriced_canon"][canonical] += 1
                         if prefix:
                             stat_add_scoped(st, prefix, model_raw, p_tok, hit,
                                             miss, out_tok, tokens, peak, credit)
@@ -1971,7 +2056,7 @@ def collect(ctx: Context) -> Snapshot:
                                        credit=credit, model_raw=model_raw)
                         else:
                             scoped_add(bkt, zrec, peak, mode, credit, model_raw)
-                    for bkt in (sd, msd):
+                    for bkt in (sd, sub_h, msd, msub_h):
                         if bkt is not None:
                             scoped_add(bkt, zrec, peak, mode, credit, model_raw)
                     continue
@@ -2012,9 +2097,15 @@ def collect(ctx: Context) -> Snapshot:
             if sd is not None:
                 sub_add_priced(sd, model_raw, p_tok, hit, miss, out_tok, tokens,
                                cost, cost_wb, cost_api, peak, mode, credit)
+                if sub_h is not None:
+                    sub_add_priced(sub_h, model_raw, p_tok, hit, miss, out_tok, tokens,
+                                   cost, cost_wb, cost_api, peak, mode, credit)
             if msd is not None:
                 sub_add_priced(msd, model_raw, p_tok, hit, miss, out_tok, tokens,
                                cost, cost_wb, cost_api, peak, mode, credit)
+                if msub_h is not None:
+                    sub_add_priced(msub_h, model_raw, p_tok, hit, miss, out_tok, tokens,
+                                   cost, cost_wb, cost_api, peak, mode, credit)
             if day:
                 bucket_add(daily_total.setdefault(day, new_daily()), rec, cost, peak,
                            cost_wb, cost_api, mode=mode, credit=credit,
@@ -2080,14 +2171,20 @@ def collect(ctx: Context) -> Snapshot:
             sub = new_stat(sp.stem)
             sub["title"] = sf.label or sf.title or sp.stem.replace("agent-", "")[:8]
             sub_days: dict[str, dict] = {}
+            sub_hours: dict[str, dict] = {}
             m_sub: dict[str, dict] = {}
-            apply(sf.records, [st, sub], sid, seen, sub_days=sub_days, m_sub=m_sub)
+            m_sub_hours: dict[str, dict] = {}
+            apply(sf.records, [st, sub], sid, seen, sub_days=sub_days, m_sub=m_sub,
+                  sub_hours=sub_hours, m_sub_hours=m_sub_hours)
             if sub["all_requests"]:
                 subs.append(sub)
                 if sub_days:
                     sub_daily.setdefault(sid, {})[sp.stem] = sub_days
+                    sub_hourly.setdefault(sid, {})[sp.stem] = sub_hours
                 for m, days in m_sub.items():
                     sub_model_daily.setdefault(m, {}).setdefault(sid, {})[sp.stem] = days
+                for m, hours in m_sub_hours.items():
+                    sub_model_hourly.setdefault(m, {}).setdefault(sid, {})[sp.stem] = hours
         if subs:
             seen_titles: dict[str, int] = {}
             for sub in subs:
@@ -2131,19 +2228,24 @@ def collect(ctx: Context) -> Snapshot:
         daily_total=daily_total, daily_by_session=daily_by_session,
         today=today, hourly_total=today_hourly, hourly_by_session=today_hourly_by_session,
         hourly_total_by_day=hourly_by_day, hourly_by_session_day=hourly_by_session_day,
-        subagents=subagents, sub_daily=sub_daily, sub_files=sub_files,
+        subagents=subagents, sub_daily=sub_daily, sub_hourly=sub_hourly, sub_files=sub_files,
         all_daily_by_session=all_daily, all_hourly_by_session=today_all_hourly,
         all_hourly_by_session_day=all_hourly_by_session_day,
         model_daily_total=model_daily, model_daily_by_session=model_daily_by_session,
         model_hourly_by_day=model_hourly_by_day,
         model_hourly_by_session_day=model_hourly_by_session_day,
         sub_model_daily=sub_model_daily,
+        sub_model_hourly=sub_model_hourly,
         day_bounds=day_bounds,
         day_bounds_by_session=day_bounds_by_session,
         files_by_account=files_by_account,
         sub_files_by_account=sub_files_by_account,
         read_errors_by_account=read_errors_by_account,
         read_error_sids=read_error_sids,
+        window_start_ms=int(ctx.hour_start_ms or 0) if fine else 0,
+        window_end_ms=int(ctx.hour_end_ms or 0) if fine else 0,
+        slot_origin_ms=int(slot_origin) if fine else 0,
+        slot_bucket_ms=int(slot_ms) if fine else 0,
     )
 
 
@@ -2195,10 +2297,18 @@ def build_report(ctx: Context, snap: Snapshot, delta: dict | None = None,
     if snap_account:
         who = "未归属账号" if snap_account == UNASSIGNED_ACCOUNT else snap_account
         lines.append(f" 账号过滤 : {who}（仅统计该账号的会话）")
+    has_hour_window = ctx.hour_start_ms is not None or ctx.hour_end_ms is not None
     if ctx.since or ctx.until:
         span_from = ctx.since.isoformat() if ctx.since else "最早"
         span_to = ctx.until.isoformat() if ctx.until else "最新"
-        lines.append(f" 统计区间 : {span_from} 至 {span_to}（含首尾，北京时间自然日）")
+        if has_hour_window:
+            # 小时窗口下 since/until 只用于定位日期，实际统计范围以下方「小时窗口」为准
+            lines.append(f" 日期定位 : {span_from} 至 {span_to}（窗口覆盖的自然日，实际统计见小时窗口）")
+        else:
+            lines.append(f" 统计区间 : {span_from} 至 {span_to}（含首尾，北京时间自然日）")
+    if has_hour_window:
+        hs, he = hour_window_bounds_text(ctx.hour_start_ms, ctx.hour_end_ms)
+        lines.append(f" 小时窗口 : {hs} 至 {he}（左闭右开整点小时，仅统计窗口内记录）")
     if ctx.meta_note:
         lines.append(f" 提示     : {ctx.meta_note}")
     if args.exclude_current and ctx.active_ids:
@@ -2372,6 +2482,11 @@ def export_files(ctx: Context, snap: Snapshot, quiet: bool = False) -> list[str]
             "model_scope": "all_models_estimate" if args.all_models else "per_model",
             "since": ctx.since.isoformat() if ctx.since else None,
             "until": ctx.until.isoformat() if ctx.until else None,
+            "hour_window": (
+                {"start_ms": ctx.hour_start_ms, "end_ms": ctx.hour_end_ms,
+                 "start": hour_window_bounds_text(ctx.hour_start_ms, ctx.hour_end_ms)[0],
+                 "end": hour_window_bounds_text(ctx.hour_start_ms, ctx.hour_end_ms)[1]}
+                if ctx.hour_start_ms is not None or ctx.hour_end_ms is not None else None),
             "model_filter": canonical_model(
                 str(getattr(args, "model_filter", "") or "")) or None,
             "account": snap_account or None,

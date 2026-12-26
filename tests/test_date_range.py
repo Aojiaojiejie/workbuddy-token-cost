@@ -390,7 +390,7 @@ def test_main_window_custom_range_and_detail(qapp, tmp_path):
         assert win.range_key == "7d"
         assert win.range_btn.text() == "日期范围"
         assert win.range_btn.property("custom") is False
-        assert win.range_seg._buttons[1].isChecked()
+        assert win.range_seg._buttons[win.range_seg._keys.index("7d")].isChecked()
     finally:
         win.close()
         qapp.processEvents()
