@@ -15,7 +15,7 @@
 ### 1.1 从 Release 包安装（推荐）
 
 ```text
-WorkBuddyTokenCost-7.0.0-win64.zip
+WorkBuddyTokenCost-7.0.1-win64.zip
 ├── WorkBuddyTokenCost.exe
 ├── WorkBuddyTokenCost_CLI.exe
 ├── LICENSE

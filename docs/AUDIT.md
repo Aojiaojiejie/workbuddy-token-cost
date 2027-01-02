@@ -1,7 +1,7 @@
 # 死引用与冗余注释审计
 
 - 审计对象：`token_cost.py`、`gui_app.py`、`scripts/*.py`、两份 `.spec`、`scripts/run-dev.cmd`
-- 审计版本：5.0.1（2026-11-25 历史审计归档；当前发布版本 7.0.0，见 CHANGELOG）
+- 审计版本：5.0.1（2026-11-25 历史审计归档；当前发布版本 7.0.1，见 CHANGELOG）
 - 审计日期：2026-11-25
 - 方法：`pyflakes 4.1.0` 静态检查 → AST 符号引用计数 → 人工追踪调用链 →
   `compileall` + 导入测试 → 23 项 pytest → 实际运行 CLI/GUI 复核

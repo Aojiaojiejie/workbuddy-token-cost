@@ -273,8 +273,9 @@ def test_account_dropdown_drives_all_views_and_detail_price_window(qapp, tmp_pat
         pw = win._price_window
         assert pw is not None and pw.snap.account == ACCT_A
         assert NICK_A in pw.header_sub.text()
-        pw.generate_usage_report()
-        rw = pw._report_window
+        assert not hasattr(pw, "report_btn")
+        win.generate_usage_report()
+        rw = win._report_window
         assert rw is not None and NICK_A in rw.report["account_label"]
 
         # 切到账号 B：A 的详情自动关闭、价格窗口重投影、旧账号冻结报告关闭
@@ -282,7 +283,7 @@ def test_account_dropdown_drives_all_views_and_detail_price_window(qapp, tmp_pat
         box.setCurrentIndex(idx_b)
         qapp.processEvents()
         assert win.account_filter == ACCT_B
-        assert opened_sid not in win.details and pw._report_window is None
+        assert opened_sid not in win.details and win._report_window is None
         assert {r["sid"] for r in win.rows} == {"sb1"} and _kpi_has(win.kpi_req, 1)
         assert win.last_snap.total["credit"] == pytest.approx(6.0)
         assert pw.snap.account == ACCT_B and pw.snap.total["requests"] == 1

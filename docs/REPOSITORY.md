@@ -18,12 +18,12 @@
 | 包管理 | `pyproject.toml`、`requirements.txt`、`requirements-dev.txt` | 运行/开发依赖 |
 | 安装器 | `installer/install.ps1`、`uninstall.ps1`、`*.cmd` | 按用户安装与卸载 |
 | 工具脚本 | `scripts/make_icon.py`、`icon_concepts.py`、`make_demo_data.py`、`run-dev.cmd` | 图标、合成数据、开发启动 |
-| 测试 | `tests/test_core.py`、`test_date_range.py`、`test_gui_assets.py`、`test_model_view.py`、`test_pricing.py`、`test_pricing_gui.py`、`test_v581.py`、`test_v5811.py`、`test_v59.py`、`test_v60.py`、`test_v70.py`、`conftest.py` | 数据层、日期范围界面、资源路径、动态定价与更新定价界面、多账号/头像面板/24 小时分时子窗口/事件区间使用时长与 24h 分模型查阅回归 |
+| 测试 | `tests/test_core.py`、`test_date_range.py`、`test_gui_assets.py`、`test_model_view.py`、`test_pricing.py`、`test_pricing_gui.py`、`test_v581.py`、`test_v5811.py`、`test_v59.py`、`test_v60.py`、`test_v70.py`、`test_v701.py`、`conftest.py` | 数据层、日期范围界面、资源路径、动态定价与更新定价界面、多账号/头像面板/24 小时分时子窗口/事件区间使用时长、24h 分模型查阅、主界面报告入口与滚轮双向缩放回归 |
 | 文档 | `README.md`、`CONTRIBUTING.md`、`SECURITY.md`、`CHANGELOG.md`、`docs/**` | 使用、贡献、安全、审计 |
 | 许可证 | `LICENSE` | MIT |
 | 资产 | `assets/app_icon.ico`、`app_icon_preview.png`、`icon_preview_sizes.png` | 体积小、构建必需 |
 | 文档截图 | `docs/images/*.png`（13 张：`dashboard`、`dashboard-custom-range`、`dashboard-single-day`、`model-view`、`date-range-picker`、`date-range-picker-single-day`、`task-detail`、`detail-single-day`、`price-change`、`price-change-compare`、`price-change-trend`、`price-change-zoom`、`usage-report`） | **合成数据**截图（`usage-report` 已按 7.0.0 使用总时长界面重拍，其余为 6.0.0 主界面/价格变化界面） |
-| 版本文档截图 | `docs/v70_assets/*.png`（`win24h_tokens`、`win24h_model_glm`、`win24h_model_unpriced`、`usage_report_duration`） | **合成数据**截图，V7.0.0 新增 24h 默认 Tokens 柱状图/分模型查阅与使用报告总时长界面 |
+| 版本文档截图 | `docs/v70_assets/*.png`（`win24h_tokens`、`win24h_model_glm`、`win24h_model_unpriced`、`usage_report_duration`）、`docs/v701_assets/*.png`（`main_report_entry`、`price_change_zoom`、`price_change_hourly`） | **合成数据**截图：V7.0.0 为 24h 默认 Tokens 柱状图/分模型查阅与使用报告总时长界面；V7.0.1 为主界面报告入口、价格变化 7 天范围缩放与单日分时缩放界面（真实 Windows 字体） |
 | CI/CD | `.github/workflows/ci.yml`、`release.yml` | 测试与发布 |
 | 仓库配置 | `.gitignore`、`.gitattributes` | 忽略规则与换行规范 |
 

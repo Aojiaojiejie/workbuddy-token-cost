@@ -412,8 +412,12 @@ def test_price_window_zoom_resets_on_range_and_model_switch(qapp, tmp_path):
         chart = pw.main_chart
         x = chart._plot.left() + chart._plot.width() * 0.6
         _click_chart(chart, x)
+        d0 = (pw._current_window(pw.snap)[1] - pw._current_window(pw.snap)[0]).days + 1
         chart.wheelEvent(_Wheel(x, 120))
-        assert chart._armed and chart.zoom_state() is not None
+        assert chart._armed and chart.zoom_state() is None
+        d1 = (pw._current_window(pw.snap)[1] - pw._current_window(pw.snap)[0]).days + 1
+        assert d1 < d0 and pw.range_key == "custom"
+        assert chart.parentWidget().property("zoomSelected") is True
         pw._on_range("7d")
         qapp.processEvents()
         assert not chart._armed and chart.zoom_state() is None
@@ -423,7 +427,9 @@ def test_price_window_zoom_resets_on_range_and_model_switch(qapp, tmp_path):
         x2 = chart2._plot.left() + chart2._plot.width() * 0.6
         _click_chart(chart2, x2)
         chart2.wheelEvent(_Wheel(x2, 120))
-        assert chart2._armed and chart2.zoom_state() is not None
+        assert chart2._armed and chart2.zoom_state() is None
+        d2 = (pw._current_window(pw.snap)[1] - pw._current_window(pw.snap)[0]).days + 1
+        assert d2 < 7 and pw.range_key == "custom"
         target = next(m for m in pw._eligible)
         pw._select_model(target)
         qapp.processEvents()

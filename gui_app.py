@@ -996,6 +996,32 @@ def fmt_duration_minutes(minutes) -> str:
     return f"{mins} 分钟"
 
 
+def wheel_zoom_steps(event) -> float:
+    """滚轮/触控板增量折算为缩放档位（+1 为一格）：向上/向前为放大，向下/向后为缩小。
+
+    angleDelta 为 0（高精度触控板）时用 pixelDelta 兜底折算，非零即可触发缩放。
+    """
+    dy = event.angleDelta().y()
+    if not dy:
+        dy = event.pixelDelta().y() * 3
+    return dy / 120.0
+
+
+def zoom_step_count(count: int, n: int, steps: float) -> int:
+    """缩放窗口点数：正 steps 放大（点数变少），负 steps 缩小（点数变多）；夹在 [min(n,6), n]。"""
+    if count <= 0 or n <= 0 or not steps:
+        return count
+    if steps > 0:
+        new_count = int(round(count * (0.8 ** steps)))
+        if new_count >= count:
+            new_count = count - 1
+    else:
+        new_count = int(round(count * (1.25 ** (-steps))))
+        if new_count <= count:
+            new_count = count + 1
+    return max(min(n, 6), min(n, new_count))
+
+
 def axis_num(v: float) -> str:
     if v <= 0:
         return "0"
@@ -1074,6 +1100,7 @@ MIN_RANGE_DATE = date(2000, 1, 1)
 RANGES = [("today", "今天"), ("7d", "近 7 天"), ("30d", "近 30 天"), ("all", "全部")]
 # 价格变化窗口的「元/日」口径只认自然日预设，与主窗口共用同一份定义，避免两处漂移
 DAY_RANGES = RANGES
+PRICE_ZOOM_SPANS = (1, 3, 7, 14, 30, 60, 90, 180, 365)
 RANGE_TIPS = {
     "today": "今天（北京时间自然日，按 0–23 整点小时展示）",
     "7d": "含今天在内的最近 7 个自然日",
@@ -2734,11 +2761,18 @@ class TimeSeriesChart(QWidget):
         self._press_pos: QPointF | None = None
         self._pending_disarm = False
         self._drag_lo = 0
+        # 非 None 时滚轮改为调整外部时间范围（本窗口不保存图内切片缩放状态）
+        self._range_zoom = None
+        self._range_reset = None
         self.setMouseTracking(True)
         self.setMinimumHeight(80)
         if zoomable:
             self.setFocusPolicy(Qt.StrongFocus)
             self.setCursor(Qt.PointingHandCursor)
+
+    def set_range_zoom_handler(self, zoom_fn, reset_fn=None):
+        self._range_zoom = zoom_fn
+        self._range_reset = reset_fn
 
     def set_data(self, points, tip_fmt=None, empty: str = "暂无数据"):
         self._points = points or []
@@ -2758,10 +2792,31 @@ class TimeSeriesChart(QWidget):
         self.update()
 
     def _can_zoom(self) -> bool:
+        # 范围缩放模式下即使只有 1 个点（单日）也允许选中图表，用滚轮扩大/缩到分时
+        if self._range_zoom is not None:
+            return bool(self._points)
         # 最少保留 6 个点；点数 <=6 或整图空态/全零（无可缩放内容）时不启用选中/缩放
         if not self._zoomable or len(self._points) <= 6:
             return False
         return any(float(p.get("value") or 0) > 0 for p in self._points)
+
+    def date_at_x(self, x: float) -> str | None:
+        """横坐标 x 对应的日期（YYYY-MM-DD）；用于按光标锚点切换时间范围。"""
+        if not self._points:
+            return None
+        lo, hi = self.visible_range()
+        n_vis = hi - lo + 1
+        if n_vis <= 0:
+            return None
+        width = self._plot.width() or max(1.0, self.width() - self._left - 4.0)
+        left = self._plot.left() if self._plot.width() else self._left
+        frac = (x - left) / width
+        frac = min(0.999999, max(0.0, frac))
+        idx = lo + min(n_vis - 1, int(frac * n_vis))
+        tip = str(self._points[idx].get("tip") or self._points[idx].get("label") or "")
+        if len(tip) >= 10 and tip[4] == "-" and tip[7] == "-":
+            return tip[:10]
+        return None
 
     # ---- 选中后缩放
     def _date_list(self) -> list[str]:
@@ -2843,11 +2898,7 @@ class TimeSeriesChart(QWidget):
             return
         lo, hi = self.visible_range()
         count = hi - lo + 1
-        min_count = min(n, 6)
-        new_count = int(round(count * (0.8 ** steps)))
-        if new_count == count:
-            new_count = count - 1 if steps > 0 else count + 1
-        new_count = max(min_count, min(n, new_count))
+        new_count = zoom_step_count(count, n, steps)
         if new_count == count:
             return
         width = self._plot.width() or max(1.0, self.width() - self._left - 4.0)
@@ -2928,7 +2979,10 @@ class TimeSeriesChart(QWidget):
         if self._can_zoom() and event.button() == Qt.LeftButton:
             self._press_pos = None
             self._pending_disarm = False
-            self.reset_zoom()
+            if self._range_reset is not None:
+                self._range_reset()
+            else:
+                self.reset_zoom()
             if not self._armed:
                 self.set_zoom_armed(True)
             self.setCursor(Qt.OpenHandCursor if self._zoom_dates else Qt.CrossCursor)
@@ -2937,14 +2991,20 @@ class TimeSeriesChart(QWidget):
             event.ignore()
 
     def wheelEvent(self, event):
-        if not self._armed or not self._can_zoom() or len(self._points) < 3:
+        if not self._armed or not self._can_zoom():
             event.ignore()
             return
-        dy = event.angleDelta().y()
-        if not dy:
+        if self._range_zoom is None and len(self._points) < 3:
             event.ignore()
             return
-        self.zoom_at(event.position().x(), dy / 120.0)
+        steps = wheel_zoom_steps(event)
+        if not steps:
+            event.ignore()
+            return
+        if self._range_zoom is not None:
+            self._range_zoom(steps, self.date_at_x(event.position().x()))
+        else:
+            self.zoom_at(event.position().x(), steps)
         event.accept()
 
     def leaveEvent(self, event):
@@ -2956,11 +3016,11 @@ class TimeSeriesChart(QWidget):
         if not self._zoomable or not (self._armed or self._zoom_dates):
             return
         n = len(self._points)
-        if not self._zoom_dates and not self._can_zoom():
-            return
-        if n < 3 and not self._zoom_dates:
-            return
-        if self._zoom_dates:
+        if self._range_zoom is not None:
+            if not self._armed:
+                return
+            text, fg = "缩放已选中 · 滚轮上缩下扩 · 再点取消", ORANGE_2
+        elif self._zoom_dates:
             lo, hi = self.visible_range()
             dates = self._date_list()
             span = (f"{dates[lo][5:]}–{dates[hi][5:]}"
@@ -2968,6 +3028,8 @@ class TimeSeriesChart(QWidget):
             text = f"已缩放 {span}（{hi - lo + 1}/{n} 天）· 再点取消"
             fg = ORANGE_2
         else:
+            if not self._can_zoom() or n < 3:
+                return
             text = "缩放已选中 · 滚轮缩放 · 再点取消"
             fg = ORANGE_2
         f = font(FONT, 10)
@@ -3240,9 +3302,9 @@ class MultiLineChart(QWidget):
 
     series: [{"name", "color", "values": [float | None, ...]}]；None 为断点；
     trend: 同结构虚线拟合趋势，与数据共用缩放窗口。
-    交互：点一下选中 → 滚轮缩放横轴（以光标位置为锚点）、按住拖动平移、双击复位；
-    再次点击取消选中并恢复全量，取消后不再响应滚轮。
-    缩放窗口按日期保存，快照刷新（日期序列未变）时保持，不跳回全量。
+    默认图内切片缩放：点一下选中 → 滚轮缩放横轴（以光标位置为锚点）、按住拖动平移、双击复位；
+    通过 set_range_zoom_handler 接入外部时间范围缩放（价格变化窗口）时，滚轮交由回调切换时间范围/粒度，
+    不再保存图内缩放窗口，双击调用外部复位回调（恢复全部范围）。
     """
 
     zoomModeChanged = Signal(bool)
@@ -3263,10 +3325,17 @@ class MultiLineChart(QWidget):
         self._press_pos: QPointF | None = None
         self._pending_disarm = False
         self._drag_lo = 0
+        # 非 None 时滚轮改为调整外部时间范围（价格变化窗口），不再做图内切片缩放
+        self._range_zoom = None
+        self._range_reset = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(160)
+
+    def set_range_zoom_handler(self, zoom_fn, reset_fn=None):
+        self._range_zoom = zoom_fn
+        self._range_reset = reset_fn
 
     # ---- 数据与坐标
     def set_data(self, labels, tips, series, empty: str = "暂无数据",
@@ -3293,6 +3362,9 @@ class MultiLineChart(QWidget):
         self.update()
 
     def _can_zoom(self) -> bool:
+        # 范围缩放模式下单日 1 个点 / 分时 24 个点都要允许选中图表后用滚轮改时间范围
+        if self._range_zoom is not None:
+            return bool(self._labels)
         # 最少保留 6 个点；点数 <=6 或整图无正值（空态）时不启用选中/缩放
         if len(self._labels) <= 6:
             return False
@@ -3301,6 +3373,22 @@ class MultiLineChart(QWidget):
                 if v is not None and float(v) > 0:
                     return True
         return False
+
+    def date_at_x(self, x: float) -> str | None:
+        """横坐标 x 对应的日期（YYYY-MM-DD）；用于按光标锚点切换时间范围。"""
+        dates = self._date_list()
+        if not dates:
+            return None
+        lo, hi = self.visible_range()
+        n_vis = hi - lo + 1
+        if n_vis <= 0:
+            return None
+        width = self._plot.width() or max(1.0, self.width() - 48.0)
+        frac = (x - self._plot.left()) / width if self._plot.width() else 0.5
+        frac = min(0.999999, max(0.0, frac))
+        idx = lo + min(n_vis - 1, int(frac * n_vis))
+        val = dates[idx]
+        return None if val.startswith("#") else val
 
     def _values(self) -> list[float]:
         out: list[float] = []
@@ -3387,11 +3475,7 @@ class MultiLineChart(QWidget):
             return
         lo, hi = self.visible_range()
         count = hi - lo + 1
-        min_count = min(n, 6)
-        new_count = int(round(count * (0.8 ** steps)))
-        if new_count == count:
-            new_count = count - 1 if steps > 0 else count + 1
-        new_count = max(min_count, min(n, new_count))
+        new_count = zoom_step_count(count, n, steps)
         if new_count == count:
             return
         width = self._plot.width() or max(1.0, self.width() - 48.0)
@@ -3477,7 +3561,10 @@ class MultiLineChart(QWidget):
         if self._can_zoom() and event.button() == Qt.LeftButton:
             self._press_pos = None
             self._pending_disarm = False
-            self.reset_zoom()
+            if self._range_reset is not None:
+                self._range_reset()
+            else:
+                self.reset_zoom()
             if not self._armed:
                 self.set_zoom_armed(True)
             self.setCursor(Qt.OpenHandCursor if self._zoom_dates else Qt.CrossCursor)
@@ -3486,14 +3573,20 @@ class MultiLineChart(QWidget):
             super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event):
-        if not self._armed or not self._can_zoom() or len(self._labels) < 3:
+        if not self._armed or not self._can_zoom():
             event.ignore()
             return
-        dy = event.angleDelta().y()
-        if not dy:
+        if self._range_zoom is None and len(self._labels) < 3:
             event.ignore()
             return
-        self.zoom_at(event.position().x(), dy / 120.0)
+        steps = wheel_zoom_steps(event)
+        if not steps:
+            event.ignore()
+            return
+        if self._range_zoom is not None:
+            self._range_zoom(steps, self.date_at_x(event.position().x()))
+        else:
+            self.zoom_at(event.position().x(), steps)
         event.accept()
 
     def leaveEvent(self, event):
@@ -3521,11 +3614,11 @@ class MultiLineChart(QWidget):
         if not (self._armed or self._zoom_dates):
             return
         n = len(self._labels)
-        if not self._zoom_dates and not self._can_zoom():
-            return
-        if n < 3 and not self._zoom_dates:
-            return
-        if self._zoom_dates and n:
+        if self._range_zoom is not None:
+            if not self._armed:
+                return
+            text, fg = "缩放已选中 · 滚轮上缩下扩 · 再次点击取消", ORANGE_2
+        elif self._zoom_dates and n:
             lo, hi = self.visible_range()
             dates = self._date_list()
             span = f"{dates[lo][5:]}–{dates[hi][5:]}" if lo < len(dates) and not dates[lo].startswith("#") \
@@ -3533,6 +3626,8 @@ class MultiLineChart(QWidget):
             text = f"已缩放 {span}（{hi - lo + 1}/{n} 天）· 拖动平移 · 双击复位 · 再次点击取消"
             fg = ORANGE_2
         else:
+            if not self._can_zoom() or n < 3:
+                return
             text = "缩放已选中 · 滚轮缩放 · 再次点击取消"
             fg = ORANGE_2
         f = font(FONT, 10)
@@ -5116,6 +5211,7 @@ class MainWindow(QWidget):
         self.eff_model = None
         self.model_filter = ""    # ""=全部模型汇总；否则为单个规范模型名
         self._price_window = None
+        self._report_window = None
         self.rows: list[dict] = []
         self.view_rows: list[dict] = []
         self.details: dict = {}
@@ -5276,6 +5372,15 @@ class MainWindow(QWidget):
         self.window24_btn.setToolTip(WINDOW24_TIP)
         self.window24_btn.clicked.connect(lambda *_: self.open_window24())
         row1.addWidget(self.window24_btn)
+        self.report_btn = QPushButton("生成使用报告")
+        self.report_btn.setObjectName("primary")
+        self.report_btn.setCursor(Qt.PointingHandCursor)
+        self.report_btn.setFixedHeight(30)
+        self.report_btn.setToolTip(
+            "按当前总览日期范围立即统计并生成使用报告子窗口（模型偏好、单日之最、使用时长/时段等）；"
+            "报告为点击时刻的数据快照，不随看板实时刷新")
+        self.report_btn.clicked.connect(lambda *_: self.generate_usage_report())
+        row1.addWidget(self.report_btn)
         self.range_note = ElidedLabel("", MUTED, 11, QFont.Normal)
         self.range_note.setObjectName("hint")
         self.range_note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -5546,6 +5651,69 @@ class MainWindow(QWidget):
         if self._price_window is win:
             self._price_window = None
         win.deleteLater()
+
+    # ---------- 使用报告（仅手动生成，生成后冻结为快照）
+    def _report_keys(self, snap) -> list[str]:
+        """使用报告日期范围：沿用主界面当前时间维度（自定义/预设/全部）。"""
+        today = date.fromisoformat(snap.today)
+        if self.range_key == "custom":
+            if self.custom_start and self.custom_end:
+                return day_span(self.custom_start, self.custom_end)
+            return []
+        if self.range_key == "today":
+            return [today.isoformat()]
+        if self.range_key == "7d":
+            return day_span(today - timedelta(days=6), today)
+        if self.range_key == "30d":
+            return day_span(today - timedelta(days=29), today)
+        days = sorted(snap.daily_total)
+        if not days:
+            return []
+        return day_span(date.fromisoformat(days[0]), today)
+
+    def generate_usage_report(self):
+        """按当前总览日期范围立即计算并打开使用报告子窗口。"""
+        snap = self.last_snap
+        if snap is None:
+            return
+        rep = build_usage_report(snap, self._report_keys(snap))
+        acct = str(getattr(snap, "account", "") or "")
+        rep["account_label"] = self._account_display(acct) if acct else ""
+        if not rep["totals"]["active_days"]:
+            self.toast("所选区间暂无用量记录，无法生成使用报告", 3500)
+            return
+        old = self._report_window
+        if old is not None:
+            self._report_window = None
+            try:
+                old.close()
+            except RuntimeError:
+                pass
+        win = UsageReportWindow(self, rep)
+        win.closed.connect(lambda w=win: self._forget_report_window(w))
+        self._report_window = win
+        scr = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        avail = scr.availableGeometry()
+        win.move(avail.left() + max(8, (avail.width() - win.width()) // 2),
+                 avail.top() + max(8, (avail.height() - win.height()) // 2))
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _forget_report_window(self, win):
+        if self._report_window is win:
+            self._report_window = None
+        win.deleteLater()
+
+    def _close_report_window(self):
+        old = self._report_window
+        if old is None:
+            return
+        self._report_window = None
+        try:
+            old.close()
+        except RuntimeError:
+            pass
 
     # ---------- 主图表
     def _build_chart_card(self):
@@ -6502,6 +6670,8 @@ class MainWindow(QWidget):
         if not full:
             return
         view = core.project_account_snapshot(full, self.account_filter)
+        # 账号切换：旧投影下冻结的使用报告关闭，避免报告与当前账号口径错位
+        self._close_report_window()
         self.last_snap = view
         self._prune_details(view)
         self._refresh_all()
@@ -7085,6 +7255,10 @@ class MainWindow(QWidget):
                 pw.close()
         except Exception:
             self._price_window = None
+        try:
+            self._close_report_window()
+        except Exception:
+            self._report_window = None
         try:
             if getattr(self, "settings", None) is not None:
                 self.settings.close()
@@ -8017,14 +8191,13 @@ class PriceChangeWindow(QDialog):
         self._chip_sig: tuple | None = None
         self._trend_cache: dict = {}          # tuple(values) -> 趋势序列；数据未变不重复拟合
         self._range_popup = None
-        self._report_window = None
         self._closed_sent = False
-        self._note_timer = QTimer(self)
-        self._note_timer.setSingleShot(True)
-        self._note_timer.timeout.connect(self._restore_live_note)
         self._drag = None
         self._init_range = False
         self._view_account: str | None = None   # 上次绘图的账号投影标识，用于识别账号切换
+        self._hourly_mode = False               # 单日分时（24 小时）视图：仅由滚轮缩放进入
+        self._valid_days_sig = None
+        self._valid_days_cache: list[date] = []
         self.setObjectName("root")
         self.setWindowTitle("价格变化 · 100 积分折算金额")
         scr = QApplication.primaryScreen().availableGeometry()
@@ -8061,15 +8234,6 @@ class PriceChangeWindow(QDialog):
         self.range_meta.setObjectName("hint")
         ctl.addWidget(self.range_meta)
         ctl.addStretch(1)
-        self.report_btn = QPushButton("生成使用报告")
-        self.report_btn.setObjectName("primary")
-        self.report_btn.setCursor(Qt.PointingHandCursor)
-        self.report_btn.setFixedHeight(30)
-        self.report_btn.setToolTip(
-            "按当前日期范围立即统计并生成使用报告子窗口（模型偏好、单日之最、使用时长/时段等）；"
-            "报告为点击时刻的数据快照，不随看板实时刷新")
-        self.report_btn.clicked.connect(lambda *_: self.generate_usage_report())
-        ctl.addWidget(self.report_btn)
         self.live_note = QLabel("随主看板实时刷新 · 只读本地数据")
         self.live_note.setObjectName("hint")
         ctl.addWidget(self.live_note)
@@ -8206,9 +8370,11 @@ class PriceChangeWindow(QDialog):
         head.addWidget(self.trend_btn)
         lay.addLayout(head)
 
-        sub = QLabel("横轴：日期 · 纵轴：100 积分折算金额（元/日）= 当日平台折算金额 ÷ 当日积分 × 100；"
-                     "点击选中后滚轮缩放，再次点击取消；每日积分/金额图同理")
+        sub = QLabel("横轴：日期（滚轮缩到单日后为小时分时）· 纵轴：100 积分折算金额（元/日）= "
+                     "平台折算金额 ÷ 积分 × 100；点击选中后滚轮缩放：向上缩小到 14/7/单日/分时，"
+                     "向下扩大到 3/7/14/30/…/全年，再次点击取消")
         sub.setObjectName("heroSub")
+        self.hero_sub = sub
         lay.addWidget(sub)
 
         self.legend_host = QWidget()
@@ -8219,7 +8385,11 @@ class PriceChangeWindow(QDialog):
 
         self.main_chart = MultiLineChart()
         self.main_chart.setMinimumHeight(200)
-        self.main_chart.setToolTip("点击主图选中后滚轮缩放；再次点击取消并恢复全量视图")
+        self.main_chart.setToolTip(
+            "点击主图选中后滚轮调整时间范围：向上逐步缩小（…14 天 → 7 天 → 单日 → 单日分时），"
+            "向下逐步扩大（单日 → … → 全年/全部可用数据）；以光标日期为锚点、不超出可用数据；"
+            "双击恢复全部范围；再次点击取消")
+        self.main_chart.set_range_zoom_handler(self._on_range_zoom, self._on_range_zoom_reset)
         self._bind_zoom_feedback(self.main_chart, card)
         lay.addWidget(self.main_chart, 1)
         return card
@@ -8236,7 +8406,7 @@ class PriceChangeWindow(QDialog):
         chart.zoomModeChanged.connect(apply)
 
     def _reset_chart_zoom(self):
-        # 切换模型或区间时清空三张图的选中态并回到全量视图，避免沿用旧区间的缩放窗口。
+        # 切换模型/区间/账号时清空三张图的选中态并释放滚轮（范围缩放模式保留当前日期范围）。
         for chart in (getattr(self, "main_chart", None),
                       getattr(self, "credit_chart", None),
                       getattr(self, "cost_chart", None)):
@@ -8285,7 +8455,10 @@ class PriceChangeWindow(QDialog):
         c3, self.rank_val, self.rank_meta, self.rank = self._mini_card(
             "模型对比 · 区间平均 100 积分折算金额", TEXT_2, "bar", "rank")
         for chart, card in ((self.credit_chart, c1), (self.cost_chart, c2)):
-            chart.setToolTip("点击图表选中后滚轮缩放横轴；再次点击取消并恢复全量视图")
+            chart.setToolTip(
+                "点击图表选中后滚轮调整时间范围：向上缩小（至单日/分时）、向下扩大（至全年/全部）；"
+                "双击恢复全部范围；再次点击取消")
+            chart.set_range_zoom_handler(self._on_range_zoom, self._on_range_zoom_reset)
             self._bind_zoom_feedback(chart, card)
         for c in (c1, c2, c3):
             row.addWidget(c, 1)
@@ -8298,8 +8471,9 @@ class PriceChangeWindow(QDialog):
         acct = str(getattr(snap, "account", "") or "")
         prev = self._view_account
         if prev is not None and prev != acct:
-            # 主看板切换账号：关闭旧投影下冻结的使用报告，重置图表缩放后按新账号重画
+            # 主看板切换账号：重置图表缩放后按新账号重画（使用报告由主窗口负责关闭）
             self._close_children()
+            self._hourly_mode = False
             self._reset_chart_zoom()
         self._view_account = acct
         owner = getattr(self, "owner", None)
@@ -8342,6 +8516,186 @@ class PriceChangeWindow(QDialog):
             return ((getattr(snap, "model_daily_total", None) or {})
                     .get(key) or {}).get(day)
         return snap.daily_total.get(day)
+
+    def _hour_bucket(self, snap, key: str, day: str, hour: int):
+        if key:
+            return (((getattr(snap, "model_hourly_by_day", None) or {})
+                     .get(key) or {}).get(day) or {}).get(hour)
+        return ((getattr(snap, "hourly_total_by_day", None) or {})
+                .get(day) or {}).get(hour)
+
+    def _data_bounds(self, snap) -> tuple[date, date] | None:
+        days = sorted(getattr(snap, "daily_total", None) or {})
+        if not days:
+            return None
+        try:
+            lo = date.fromisoformat(days[0])
+            hi = max(date.fromisoformat(snap.today), date.fromisoformat(days[-1]))
+        except (TypeError, ValueError):
+            return None
+        return (lo, hi) if hi >= lo else None
+
+    def _valid_price_days(self, snap, defs: list[dict]) -> list[date]:
+        """当前所选模型下能算出 100 积分折算金额的有效日期（按日桶）。"""
+        sig = (id(snap), getattr(snap, "scanned_at", 0), tuple(d["key"] for d in defs))
+        if self._valid_days_sig == sig:
+            return self._valid_days_cache
+        bounds = self._data_bounds(snap)
+        valid: list[date] = []
+        if bounds is not None:
+            lo, hi = bounds
+            total = (hi - lo).days + 1
+            for i in range(total):
+                day = lo + timedelta(days=i)
+                ds = day.isoformat()
+                for d in defs:
+                    b = self._bucket(snap, d["key"], ds)
+                    if b and core.credit_value_per_100(b) is not None:
+                        valid.append(day)
+                        break
+        self._valid_days_sig = sig
+        self._valid_days_cache = valid
+        return valid
+
+    def _day_has_hourly(self, snap, defs: list[dict], day: date) -> bool:
+        ds = day.isoformat()
+        for d in defs:
+            mapping = (self._hourly_hours(snap, d["key"], ds))
+            for h in range(24):
+                b = mapping.get(h)
+                if b and core.credit_value_per_100(b) is not None:
+                    return True
+        return False
+
+    def _hourly_hours(self, snap, key: str, day: str) -> dict:
+        if key:
+            return (((getattr(snap, "model_hourly_by_day", None) or {})
+                     .get(key) or {}).get(day) or {})
+        return ((getattr(snap, "hourly_total_by_day", None) or {})
+                .get(day) or {})
+
+    def _current_window(self, snap) -> tuple[date, date]:
+        if self.range_key == "custom" and self.custom_start and self.custom_end:
+            return self.custom_start, self.custom_end
+        keys = self._keys(snap)
+        if keys:
+            return date.fromisoformat(keys[0]), date.fromisoformat(keys[-1])
+        today = date.fromisoformat(snap.today)
+        return today, today
+
+    @staticmethod
+    def _nearest_day(days: list[date], anchor: date) -> date:
+        return min(days, key=lambda d: (abs((d - anchor).days), d))
+
+    def _set_zoom_range(self, start: date, end: date, *, hourly: bool):
+        self.range_key = "custom"
+        self.custom_start, self.custom_end = start, end
+        self._hourly_mode = bool(hourly)
+        self.range_seg.clear()
+        self._sync_range_controls()
+        self._refresh()
+
+    def _on_range_zoom_reset(self):
+        """双击主图/副图：恢复全部可用数据范围（停留当前账号与模型选择）。"""
+        snap = self.snap
+        if snap is None:
+            return
+        self._hourly_mode = False
+        self.range_key = "all"
+        self.range_seg.set_value("all")
+        self._sync_range_controls()
+        self._refresh()
+
+    def _on_range_zoom(self, steps: float, anchor_text: str | None):
+        """滚轮切换时间范围与粒度（不改变账号/模型；只调整日期窗口）。
+
+        阶梯：分时(单日 24 小时) ↔ 1/3/7/14/30/60/90/180/365 天 ↔ 全部可用数据；以光标处日期为锚点，
+        目标窗口夹在可用数据范围内并保证至少落在一个有效价格日，避免放大/缩小后出现空图。
+        """
+        snap = self.snap
+        if snap is None or not steps:
+            return
+        defs = self._series_defs()
+        valid_days = self._valid_price_days(snap, defs)
+        bounds = self._data_bounds(snap)
+        if not valid_days or bounds is None:
+            return
+        min_day, max_day = bounds
+        avail_days = (max_day - min_day).days + 1
+        cur_start, cur_end = self._current_window(snap)
+        try:
+            anchor = date.fromisoformat(anchor_text) if anchor_text else None
+        except (TypeError, ValueError):
+            anchor = None
+        if anchor is None:
+            anchor = cur_start + timedelta(days=((cur_end - cur_start).days) // 2)
+        anchor = max(min_day, min(max_day, anchor))
+        levels = [n for n in PRICE_ZOOM_SPANS if n <= max(1, avail_days)]
+        if not levels:
+            levels = [1]
+        notch = max(1, min(4, int(round(abs(float(steps))))))
+        zoom_in = steps > 0
+        for _ in range(notch):
+            if zoom_in:
+                if self._hourly_mode:
+                    break
+                cur_start, cur_end = self._current_window(snap)
+                cur_days = (cur_end - cur_start).days + 1
+                if cur_days <= 1:
+                    day = self._nearest_day(valid_days, anchor)
+                    if self._day_has_hourly(snap, defs, day):
+                        self._set_zoom_range(day, day, hourly=True)
+                    break
+                smaller = [n for n in levels if n < cur_days]
+                if not smaller:
+                    break
+                target = max(smaller)
+                if target >= cur_days:
+                    break
+                self._apply_range_window(snap, target, anchor, valid_days, bounds)
+            else:
+                if self._hourly_mode:
+                    day = self.custom_start or anchor
+                    self._set_zoom_range(day, day, hourly=False)
+                    continue
+                cur_start, cur_end = self._current_window(snap)
+                cur_days = (cur_end - cur_start).days + 1
+                larger = [n for n in levels if n > cur_days]
+                target = min(larger) if larger else None
+                if target is None:
+                    if cur_days < avail_days:
+                        target = avail_days
+                    else:
+                        break
+                target = min(target, avail_days)
+                if target <= cur_days:
+                    break
+                self._apply_range_window(snap, target, anchor, valid_days, bounds)
+
+    def _apply_range_window(self, snap, span: int, anchor: date,
+                            valid_days: list[date], bounds: tuple[date, date]):
+        min_day, max_day = bounds
+        span = max(1, min(int(span), (max_day - min_day).days + 1))
+        start = anchor - timedelta(days=(span - 1) // 2)
+        end = start + timedelta(days=span - 1)
+        if start < min_day:
+            start = min_day
+            end = start + timedelta(days=span - 1)
+        if end > max_day:
+            end = max_day
+            start = end - timedelta(days=span - 1)
+        # 锚点恰在无数据日且窗口内没有任何有效价格日时，以最近有效日为中心平移窗口
+        if not any(start <= d <= end for d in valid_days):
+            near = self._nearest_day(valid_days, anchor)
+            start = near - timedelta(days=(span - 1) // 2)
+            end = start + timedelta(days=span - 1)
+            if start < min_day:
+                start = min_day
+                end = start + timedelta(days=span - 1)
+            if end > max_day:
+                end = max_day
+                start = end - timedelta(days=span - 1)
+        self._set_zoom_range(start, end, hourly=False)
 
     def _excluded_models(self, items: list[dict]):
         excluded = [it["model"] for it in items
@@ -8528,6 +8882,21 @@ class PriceChangeWindow(QDialog):
             series.append({"name": d["name"], "color": d["color"], "values": vals})
             totals[d["key"]] = per_100_credit(cw, cr)
 
+        hourly = bool(self._hourly_mode and len(keys) == 1)
+        if hourly:
+            # 单日分时：横轴 0–23 时，每点 = 当小时平台折算金额 ÷ 当小时积分 × 100
+            day = keys[0]
+            labels = [f"{h:02d}:00" for h in range(24)]
+            tips = [f"{day} {h:02d}:00 · 100 积分折算金额（元/日）" for h in range(24)]
+            series = []
+            for d in defs:
+                hours = self._hourly_hours(snap, d["key"], day)
+                vals = []
+                for h in range(24):
+                    b = hours.get(h)
+                    vals.append(core.credit_value_per_100(b) if b else None)
+                series.append({"name": d["name"], "color": d["color"], "values": vals})
+
         # 趋势拟合：每个序列至少 4 个有效数据日才可用；不足时自动关闭并禁用按钮
         valid_counts = [sum(1 for v in s["values"] if v is not None) for s in series]
         can_trend = bool(series) and any(c >= 4 for c in valid_counts)
@@ -8594,6 +8963,22 @@ class PriceChangeWindow(QDialog):
         self.k_sum.set_value(fmt_money(tot_cw), "CNY",
                              f"积分 {tot_cr:,.1f} · 请求 {req_sum:,} 次")
 
+        if hourly:
+            day = keys[0]
+            credit_pts, cost_pts = [], []
+            for h in range(24):
+                cw = cr = 0.0
+                for d in defs:
+                    b = self._hour_bucket(snap, d["key"], day, h)
+                    if not b:
+                        continue
+                    cw += float(b.get("cost_wb") or 0.0)
+                    cr += float(b.get("credit") or 0.0)
+                credit_pts.append({"label": f"{h:02d}",
+                                   "tip": f"{day} {h:02d}:00–{h:02d}:59", "value": cr})
+                cost_pts.append({"label": f"{h:02d}",
+                                 "tip": f"{day} {h:02d}:00–{h:02d}:59", "value": cw})
+
         if keys:
             span = compact_span(date.fromisoformat(keys[0]), date.fromisoformat(keys[-1]))
             if not self.selected_models:
@@ -8602,13 +8987,21 @@ class PriceChangeWindow(QDialog):
                 scope_txt = f"单模型 · {series[0]['name']}"
             else:
                 scope_txt = f"{len(series)} 个模型对比"
-            self.hero_meta.setText(f"· {span}（{len(keys)} 天）· {scope_txt}")
+            if hourly:
+                self.hero_meta.setText(f"· {keys[0]} · 单日分时（24 小时）· {scope_txt}")
+            else:
+                self.hero_meta.setText(f"· {span}（{len(keys)} 天）· {scope_txt}")
         else:
             self.hero_meta.setText("· 暂无数据区间")
 
         self._set_legend(defs, totals, trend_on=trend_on, trend_shown=bool(trend_series))
+        daily_sub = ("横轴：日期 · 纵轴：100 积分折算金额（元/日）= 当日平台折算金额 ÷ 当日积分 × 100；"
+                     "点击选中后滚轮缩放：向上缩小到 14/7/单日/分时，向下扩大到 3/7/14/30/…/全年，再次点击取消")
+        hourly_sub = ("横轴：小时（单日分时 0–23 时）· 纵轴：100 积分折算金额（元/日）= "
+                      "当小时平台折算金额 ÷ 当小时积分 × 100；滚轮向下扩大日期范围，双击恢复全部，再次点击取消")
+        self.hero_sub.setText(hourly_sub if hourly else daily_sub)
         empty = ("当前时间范围暂无数据" if not keys else
-                 "所选模型在该区间没有平台积分与折算金额数据")
+                 ("该日暂无分时数据" if hourly else "所选模型在该区间没有平台积分与折算金额数据"))
         self.main_chart.set_data(labels, tips, series, empty=empty, unit="¥",
                                  trend=trend_series)
 
@@ -8618,8 +9011,8 @@ class PriceChangeWindow(QDialog):
                                  empty="所选区间暂无平台折算金额")
         self.credit_val.setText(f"{tot_cr:,.1f}")
         self.cost_val.setText(fmt_money(tot_cw))
-        self.credit_meta.setText("积分/日")
-        self.cost_meta.setText("元/日")
+        self.credit_meta.setText("积分/时" if hourly else "积分/日")
+        self.cost_meta.setText("元/时" if hourly else "元/日")
 
         rows = []
         cmap = self._color_map()
@@ -8642,54 +9035,10 @@ class PriceChangeWindow(QDialog):
         self.rank_val.setText("")
         self.rank_meta.setText(f"{len(rows)} 个模型 · 区间加权")
 
-    # ---------- 使用报告（仅手动生成，生成后冻结为快照）
-    def generate_usage_report(self):
-        """按当前总览日期范围立即计算并打开使用报告子窗口。"""
-        snap = self.snap
-        if snap is None:
-            return
-        rep = build_usage_report(snap, self._keys(snap))
-        acct = str(getattr(snap, "account", "") or "")
-        owner = getattr(self, "owner", None)
-        rep["account_label"] = (owner._account_display(acct)
-                                if acct and owner is not None
-                                and hasattr(owner, "_account_display") else "")
-        if not rep["totals"]["active_days"]:
-            self.live_note.setText("所选区间暂无用量记录，无法生成使用报告")
-            self._note_timer.start(3500)
-            return
-        old = self._report_window
-        if old is not None:
-            self._report_window = None
-            try:
-                old.close()
-            except RuntimeError:
-                pass
-        win = UsageReportWindow(self, rep)
-        win.closed.connect(lambda w=win: self._forget_report_window(w))
-        self._report_window = win
-        scr = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
-        avail = scr.availableGeometry()
-        win.move(avail.left() + max(8, (avail.width() - win.width()) // 2),
-                 avail.top() + max(8, (avail.height() - win.height()) // 2))
-        win.show()
-        win.raise_()
-        win.activateWindow()
-
-    def _restore_live_note(self):
-        try:
-            self.live_note.setText("随主看板实时刷新 · 只读本地数据")
-        except RuntimeError:
-            pass
-
-    def _forget_report_window(self, win):
-        if self._report_window is win:
-            self._report_window = None
-        win.deleteLater()
-
     # ---------- 区间
     def _on_range(self, key: str):
         self.range_key = key
+        self._hourly_mode = False
         self.range_seg.set_value(key)
         self._sync_range_controls()
         self._reset_chart_zoom()
@@ -8710,11 +9059,20 @@ class PriceChangeWindow(QDialog):
         today = date.fromisoformat(self.snap.today) if self.snap else datetime.now(core.CN_TZ).date()
         if self.range_key == "custom" and self.custom_start and self.custom_end:
             s, e = self.custom_start, self.custom_end
-            self.range_btn.set_state(f"{s:%Y-%m-%d} → {e:%Y-%m-%d}", True)
+            if self._hourly_mode and s == e:
+                self.range_btn.set_state(f"{s:%Y-%m-%d} · 分时", True)
+            else:
+                self.range_btn.set_state(f"{s:%Y-%m-%d} → {e:%Y-%m-%d}", True)
         else:
             s, e = self._effective_range() if self.snap else (today, today)
             self.range_btn.set_state("日期范围", False)
         days = (e - s).days + 1
+        if self._hourly_mode and s == e:
+            self.range_meta.setText(f"{s:%Y-%m-%d} · 单日分时（24 小时）")
+            self.range_btn.setToolTip(
+                f"当前区间：{s:%Y-%m-%d} 单日分时（按 0–23 时展示，共 24 小时）\n"
+                "点击打开日历选择日期范围（含首尾，北京时间自然日）")
+            return
         self.range_meta.setText(f"{compact_span(s, e)} · {days} 天 · 按日")
         self.range_btn.setToolTip(
             f"当前区间：{s:%Y-%m-%d} 至 {e:%Y-%m-%d}（{days} 天）\n"
@@ -8762,6 +9120,7 @@ class PriceChangeWindow(QDialog):
         start, end = clamp_range(start, end, today)
         self.custom_start, self.custom_end = start, end
         self.range_key = "custom"
+        self._hourly_mode = False
         self.range_seg.clear()
         self._sync_range_controls()
         self._reset_chart_zoom()
@@ -8775,13 +9134,6 @@ class PriceChangeWindow(QDialog):
 
     def _close_children(self):
         try:
-            if self._report_window is not None:
-                rw = self._report_window
-                self._report_window = None
-                rw.close()
-        except RuntimeError:
-            self._report_window = None
-        try:
             if self._range_popup is not None:
                 self._range_popup.close()
                 self._range_popup = None
@@ -8789,7 +9141,7 @@ class PriceChangeWindow(QDialog):
             self._range_popup = None
 
     def reject(self):
-        """Esc / 取消：清理弹层与报告窗口并通知父窗口，再走 QDialog.reject 隐藏。"""
+        """Esc / 取消：清理日期弹层并通知父窗口，再走 QDialog.reject 隐藏。"""
         self._close_children()
         self._notify_closed()
         super().reject()
@@ -9759,12 +10111,8 @@ def main() -> int:
 
     if opts.shot_report:
         def open_report_and_grab():
-            win.open_price_window()
-            pw = win._price_window
-            if pw is None:
-                raise RuntimeError("价格窗口未打开")
-            pw.generate_usage_report()
-            rw = getattr(pw, "_report_window", None)
+            win.generate_usage_report()
+            rw = getattr(win, "_report_window", None)
             if rw is None:
                 raise RuntimeError("使用报告未生成（当前区间可能没有数据）")
 

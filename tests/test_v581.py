@@ -553,7 +553,7 @@ def test_timeseries_opt_in_click_toggle_zoom(qapp, style):
 
 
 def test_price_window_zoom_border_and_bottom_charts_sync(qapp, tmp_path):
-    """价格窗口三图独立选中，卡片边框高亮；再次点击恢复边框原色并释放滚轮。"""
+    """价格窗口三图共用「滚轮切换时间范围」：点选高亮、向上缩小范围、再次点击取消并释放滚轮。"""
     root = tmp_path / "wb"
     info = _build_root(root)
     for k in range(3, 32):
@@ -577,15 +577,17 @@ def test_price_window_zoom_border_and_bottom_charts_sync(qapp, tmp_path):
         cases = [(pw.main_chart, "heroCard"), (pw.credit_chart, "card"),
                  (pw.cost_chart, "card")]
         for chart, obj_name in cases:
+            pw._on_range_zoom_reset()
+            pw._refresh()
+            qapp.processEvents()
+            for c in (pw.main_chart, pw.credit_chart, pw.cost_chart):
+                c.set_zoom_armed(False)
             card = chart.parentWidget()
             assert card.objectName() == obj_name
             assert card.property("zoomSelected") is False
-            if isinstance(chart, gui_app.TimeSeriesChart):
-                assert chart._zoomable
-                n_all = len(chart._points)
-            else:
-                n_all = len(chart._labels)
-            assert n_all >= 7
+            start0, end0 = pw._current_window(pw.snap)
+            days0 = (end0 - start0).days + 1
+            assert days0 >= 7
             modes = []
             chart.zoomModeChanged.connect(modes.append)
             idle_img = card.grab().toImage()
@@ -602,19 +604,22 @@ def test_price_window_zoom_border_and_bottom_charts_sync(qapp, tmp_path):
             w = _Wheel(x, 120)
             chart.wheelEvent(w)
             assert w.accepted is True
-            z = chart.zoom_state()
-            lo, hi = chart.visible_range()
-            assert z is not None and 0 <= lo < hi < n_all and (lo, hi) != (0, n_all - 1)
-            # 快照重算不丢缩放日期窗口或选中态。
+            start1, end1 = pw._current_window(pw.snap)
+            days1 = (end1 - start1).days + 1
+            # 滚轮向上切到更小时间范围（不是图内切片缩放），选中态保持
+            assert days1 < days0 and chart._armed
+            assert chart.zoom_state() is None
+            assert pw.range_key == "custom"
+            # 快照重算不丢当前时间范围与选中态。
             pw._refresh()
             qapp.processEvents()
-            assert chart._armed and chart.zoom_state() == z
+            assert chart._armed and pw._current_window(pw.snap) == (start1, end1)
             assert card.property("zoomSelected") is True
-            # 点回选中图取消：边框恢复原样、视图回全量、滚轮放行。
+            # 点回选中图取消：边框恢复原样、滚轮放行，时间范围保持不变。
             _click_chart(chart, chart._plot.center().x())
             qapp.processEvents()
             assert not chart._armed and modes == [True, False]
-            assert chart.zoom_state() is None and chart.visible_range() == (0, n_all - 1)
+            assert pw._current_window(pw.snap) == (start1, end1)
             assert card.property("zoomSelected") is False
             restored_img = card.grab().toImage()
             assert restored_img != active_img

@@ -899,16 +899,18 @@ def test_estimate_mode_filter_and_price_exclusion(qapp, tmp_path):
         assert pw._eligible == ["deepseek-flash", "glm-5.3-flash"]
         assert "Hy4.1 Flash（未定价）" in pw.chip_note.text()
         assert "hy4.1-flash" not in pw._chips
-        # 估算模式下使用报告如实标注「含估算」，不把估算金额冒充真实价
-        pw.generate_usage_report()
+        # 估算模式下使用报告如实标注「含估算」，不把估算金额冒充真实价（报告入口在主窗口）
+        assert not hasattr(pw, "report_btn")
+        assert win.report_btn.text() == "生成使用报告"
+        win.generate_usage_report()
         qapp.processEvents()
-        rw_est = pw._report_window
+        rw_est = win._report_window
         assert rw_est is not None and rw_est.report["estimated_requests"] > 0
         assert not rw_est.estimate_note.isHidden()
         assert "含估算" in rw_est.estimate_note.text()
         rw_est.close()
         qapp.processEvents()
-        assert pw._report_window is None
+        assert win._report_window is None
         pw.close()
         qapp.processEvents()
     finally:
@@ -1430,16 +1432,13 @@ def test_usage_report_window_freeze_and_lifecycle(qapp, tmp_path):
     try:
         assert wait_until(qapp, lambda: win.last_snap is not None)
         win.on_range_changed("all")
-        win.open_price_window()
-        qapp.processEvents()
-        pw = win._price_window
-        orig_snap = pw.snap
-        pw.apply_custom_range(d1, today)
+        orig_snap = win.last_snap
+        win.apply_custom_range(d1, today)
         qapp.processEvents()
 
-        pw.report_btn.click()
+        win.report_btn.click()
         qapp.processEvents()
-        rw = pw._report_window
+        rw = win._report_window
         assert rw is not None and rw.report["totals"]["active_days"] == 3
         frozen = json.loads(json.dumps(rw.report["totals"]))
         assert frozen["requests"] == sum(b["requests"] for b in orig_snap.day_bounds.values())
@@ -1454,50 +1453,50 @@ def test_usage_report_window_freeze_and_lifecycle(qapp, tmp_path):
         # 生成后冻结：后续快照变化不改变已打开报告
         fake = replace(orig_snap, daily_total={
             d: {**b, "credit": b["credit"] * 2} for d, b in orig_snap.daily_total.items()})
-        pw.set_snapshot(fake)
+        win.on_snapshot((fake, win._round_no + 1), keep_prev=True)
         qapp.processEvents()
-        assert pw._report_window is rw and rw.report["totals"] == frozen
+        assert win._report_window is rw and rw.report["totals"] == frozen
         # 再次手动生成：重新计算并替换为新的报告窗口
-        pw.generate_usage_report()
+        win.generate_usage_report()
         qapp.processEvents()
-        rw2 = pw._report_window
+        rw2 = win._report_window
         assert rw2 is not None and rw2 is not rw
         assert rw2.report["totals"]["credit"] == pytest.approx(frozen["credit"] * 2)
         rw2.reject()
         qapp.processEvents()
-        assert pw._report_window is None
+        assert win._report_window is None
         # 关闭按钮路径（closeEvent）同样清理引用并隐藏
-        pw.generate_usage_report()
+        win.generate_usage_report()
         qapp.processEvents()
-        rw_close = pw._report_window
+        rw_close = win._report_window
         assert rw_close is not None
         rw_close.close()
         assert not rw_close.isVisible()
         qapp.processEvents()
-        assert pw._report_window is None
+        assert win._report_window is None
 
-        # 空区间不生成，并在工具条提示
-        pw.set_snapshot(orig_snap)
-        pw.apply_custom_range(date(2001, 1, 1), date(2001, 1, 2))
+        # 空区间不生成，并提示
+        win.on_snapshot((orig_snap, win._round_no + 1), keep_prev=True)
+        win.apply_custom_range(date(2001, 1, 1), date(2001, 1, 2))
         qapp.processEvents()
-        pw.generate_usage_report()
+        win.generate_usage_report()
         qapp.processEvents()
-        assert pw._report_window is None
-        assert "暂无用量记录" in pw.live_note.text()
-        pw._restore_live_note()
-        assert "实时刷新" in pw.live_note.text()
+        assert win._report_window is None
+        assert "暂无用量记录" in win.status.text()
 
-        # 关闭价格窗口时报告窗口一并关闭
-        pw.apply_custom_range(d1, today)
+        # 关闭主窗口时报告窗口一并关闭
+        win.apply_custom_range(d1, today)
         qapp.processEvents()
-        pw.generate_usage_report()
+        win.generate_usage_report()
         qapp.processEvents()
-        rw3 = pw._report_window
-        assert rw3 is not None
-        pw.close()
-        assert pw._report_window is None
-        assert not rw3.isVisible()
+        rw3 = win._report_window
+        assert rw3 is not None and rw3.isVisible()
+        closed_flags = []
+        rw3.closed.connect(lambda: closed_flags.append(1))
+        win.close()
         qapp.processEvents()
+        assert win._report_window is None
+        assert closed_flags == [1]
         assert win._price_window is None
     finally:
         win.close()

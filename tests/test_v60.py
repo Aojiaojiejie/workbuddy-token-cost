@@ -1015,13 +1015,15 @@ def test_toolbar_two_rows_and_low_frequency_controls_in_settings(qapp, tmp_path)
         card = win.toolbar_card
         assert card.height() == 88
         rows = [
-            [win.range_seg, win.range_btn, win.window24_btn, win.range_note],
+            [win.range_seg, win.range_btn, win.window24_btn, win.report_btn, win.range_note],
             [*win._filter_labels, win.model_box, win.search, win.exclude,
              win.trend_btn, win.price_btn, win.refresh_btn],
         ]
         assert [lab.text() for lab in win._filter_labels] == ["模型视图"]
         assert win.window24_btn.text() == "24 小时分时"
         assert "冻结" in win.window24_btn.toolTip() or "不刷新" in win.window24_btn.toolTip()
+        assert win.report_btn.text() == "生成使用报告"
+        assert win.toolbar_card.isAncestorOf(win.report_btn)
         centers = []
         for row in rows:
             ys = []
@@ -1078,7 +1080,7 @@ def test_toolbar_narrow_first_show_and_hidden_resize_reappear(qapp, tmp_path):
         assert win.width() <= 800
         assert all(lab.isHidden() for lab in win._filter_labels), "首启窄屏标签应已收起"
         rows = [
-            [win.range_seg, win.range_btn, win.window24_btn, win.range_note],
+            [win.range_seg, win.range_btn, win.window24_btn, win.report_btn, win.range_note],
             [w for w in (win._filter_labels[0], win.model_box, win.search, win.exclude,
                          win.trend_btn, win.price_btn, win.refresh_btn) if not w.isHidden()],
         ]
