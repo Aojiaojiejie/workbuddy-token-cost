@@ -3,6 +3,60 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [7.0.0] - 2027-01-01
+
+使用报告新增「使用总时长」（精确到分钟）；近 24 小时分时子窗口支持在冻结快照内按模型查阅，
+主图改为默认展示 Tokens 柱状图，指标顺序调整为 Tokens 在前、消费第二。
+
+### Added
+
+- **使用报告 · 使用总时长**：核心采集在 `read_file_cached` 单遍读行中同时收集活动事件时间戳与工具区间
+  （`FileScan.activity_times` / `tool_spans`，沿用 `(mtime_ns, size)` 文件缓存），`Snapshot` 新增
+  `usage_intervals_by_session`（sids → 会话合并活跃区间元组，含子 agent 文件事件；无 token 用量记录但
+  产生事件/工具区间的会话也计入）、`usage_event_count_by_session_day` /
+  `usage_tool_span_count_by_session_day` / `usage_account_by_session`（按账号投影过滤深拷贝），
+  删除旧 5 分钟活跃格字段 `usage_slot5_total_by_day` / `usage_slot5_by_session_day`。
+  **口径 = 会话事件区间并集**：主会话与子 agent jsonl 中带有效时间戳的记录（排除 session-meta /
+  file-history-snapshot / ai-title）为活动事件，同会话（含子 agent）相邻事件间隔 ≤ `USAGE_IDLE_GAP_SECONDS`
+  （300 秒）连成区间，并与按 `callId` 配对的 `function_call → function_call_result` 工具执行区间取并集
+  （整段计入，无论多长；缺 result 的 call 只算活动时间点，孤立 result 忽略区间）；报告对所选账号快照内
+  全部会话区间按所选日期（北京时间自然日，跨午夜工具区间按日切分）裁剪后做全局墙钟并集（并发只算一次），
+  先合计总秒数再 `int((seconds + 30) // 60)` 四舍五入到分钟，格式化为「X 天 X 小时 X 分钟」。
+  `build_usage_report()` 的 `usage_time` 改为 `seconds` / `minutes` / `hours` / `text` / `segments` /
+  `event_count` / `tool_spans` / `idle_gap_seconds`，`totals` 用 `usage_seconds` / `usage_minutes` /
+  `usage_hours`（删除旧 `usage_slots` / `slot_minutes`）；缺 `usage_intervals_by_session` 的旧快照或空区间
+  返回 `None` 并在界面显示 `—`，不伪造 0。报告 KPI 第六张为「使用总时长」（副标题「工具执行整段计入 ·
+  活动间隔≤5分钟合并 · 跨会话去重」），结论句追加累计使用总时长，页脚更新口径说明；
+  `fmt_duration_minutes()` 统一格式化，`KpiCard` 按 `value` 实际可用宽度（`QTextDocument` 同源实测
+  富文本宽度）在 `1–21/27px` 内动态缩字号，窗口最小宽 1010 与 1024 下长文案（如「3 天 12 小时 45 分钟」
+  「999 天 23 小时 59 分钟」）不裁切；报告区间/计数与 24h 模型下拉对畸形/旧格式留档值（非 dict、非数值、
+  `±inf`、异常区间项）容错忽略，不抛异常。
+- **近 24 小时分时 · 分模型查阅**：子窗口新增「模型视图」下拉（`Window24h.model_box`），可切换
+  「全部模型」或窗口内有数据的任意规范模型；KPI、主图、分时区间表、任务明细表、子 agent 归集与未定价
+  「未定价」标注全部随所选模型联动。窗口仍只在打开时采集一次并冻结：采集改为不按模型裁剪全模型记录，
+  初始选中沿用打开时刻主界面模型；切换模型或金额口径只重绘同一份冻结快照，不重新采集、不影响主界面；
+  主界面所选模型在窗口内无记录时保留该选项并展示空态，可随时切回其他模型。
+
+### Changed
+
+- **近 24 小时分时主图默认 Tokens 柱状图**：新增 24h 子窗口专用指标顺序
+  `WINDOW24_METRICS = [Tokens, 消费, 请求, 积分]`（默认选中 Tokens、柱状样式与 Tokens 配色），
+  主窗口 / 详情窗口的全局 `METRICS`（消费在前）保持不变。
+- **版本号**：`token_cost.VERSION`、`pyproject.toml`、`version_info.txt`、`requirements-lock.txt`、
+  `docs/INSTALL.md` 同步为 `7.0.0`。
+
+### Tests
+
+- 新增 `tests/test_v70.py` 12 项：使用总时长事件区间真值（>5 分钟工具区间整段计入、≤5 分钟桥接 /
+  >5 分钟断开、元数据排除、子 agent 跨文件桥接、并行会话墙钟去重、跨午夜裁剪、重复/非法 keys、
+  四舍五入进位与 `fmt_duration_minutes`、账号 A/B/未归属投影与深拷贝隔离、旧快照空值与畸形值容错、
+  热刷新零重读与变化文件重读缓存）、KPI 卡片/副标题/页脚/结论句、24h 分模型切换与独立真值核对
+  （全部/GLM/未定价/本地部署/DeepSeek 多账号口径、冻结不重采集、分时表与任务表、跨午夜槽位合并）、
+  主图默认 Tokens 柱状图与指标顺序、主界面初始模型延续与窗口内无记录模型的空态切换、报告最小宽度
+  1010 不裁切、畸形 24h 模型留档值容错；全套 231 passed。
+- `tests/test_model_view.py` 的 30 天窗口首标签断言改为按是否跨年计算 `YY/MM/DD` 或 `MM/DD`，
+  修复跨年（2026-12-03 → 2027-01-01）时测试自身失败的问题。
+
 ## [6.0.0] - 2026-12-26
 
 主窗口工具栏精简为两行并把账号与低频操作收进右上角头像设置面板；「近 24 小时」由时间维度预设

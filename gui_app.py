@@ -34,7 +34,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter,
-    QPainterPath, QPalette, QPen, QPixmap,
+    QPainterPath, QPalette, QPen, QPixmap, QTextDocument,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QFileDialog,
@@ -981,6 +981,21 @@ def fmt_tokens(n) -> str:
     return str(n)
 
 
+def fmt_duration_minutes(minutes) -> str:
+    """把分钟数格式化为「X 天 X 小时 X 分钟」，用于报告里的使用总时长。"""
+    try:
+        total = max(0, int(minutes))
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    days, rem = divmod(total, 1440)
+    hours, mins = divmod(rem, 60)
+    if days:
+        return f"{days} 天 {hours} 小时 {mins} 分钟"
+    if hours:
+        return f"{hours} 小时 {mins} 分钟"
+    return f"{mins} 分钟"
+
+
 def axis_num(v: float) -> str:
     if v <= 0:
         return "0"
@@ -1067,7 +1082,11 @@ RANGE_TIPS = {
 }
 WINDOW24_TITLE = "近 24 小时分时"
 WINDOW24_TIP = ("打开「近 24 小时分时」子窗口：以打开时刻为终点往前 24 小时，按 5 分钟区间统计到"
-                "具体分钟；打开时统计一次并冻结，关闭窗口后重新打开才重新统计")
+                "具体分钟；打开时统计一次并冻结，关闭窗口后重新打开才重新统计；"
+                "窗口内可在已冻结快照上按模型查阅")
+# 24h 子窗口主图独立顺序：默认 Tokens 柱状图，消费第二（主窗口/详情窗口仍用 METRICS 的消费优先）
+WINDOW24_METRICS = [("tokens", "Tokens"), ("cost", "消费"),
+                    ("requests", "请求"), ("credits", "积分")]
 
 
 def month_first(d: date) -> date:
@@ -1761,26 +1780,72 @@ class KpiCard(QFrame):
 
         self.value = QLabel("--")
         self.value.setTextFormat(Qt.RichText)
+        # 字号自适应依赖卡片的实际可用宽度；忽略 sizeHint 宽度可避免「缩字号→sizeHint 变小→
+        # 重新分配更窄→继续缩字号」的布局反馈（离线字体度量放大时尤其明显）
+        self.value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.value.installEventFilter(self)
         lay.addWidget(self.value)
+        self._value_main = "--"
+        self._value_unit = ""
+        self._value_size = 0
 
         self.sub = ElidedLabel("", MUTED, 11, QFont.Normal)
         lay.addWidget(self.sub)
         lay.addStretch(1)
+
+    def sizeHint(self):
+        # 宽度不参与布局 hint：避免「缩字号→QLabel sizeHint 变化→重新分配卡片宽度→再缩字号」的反馈环，
+        # 各卡由父布局 stretch 均分（内容最小宽度仍由 minimumSizeHint 约束），渲染结果一次稳定
+        return QSize(0, self.minimumHeight())
 
     def add_accessory(self, widget):
         """在标题行右侧挂一个小组件（如口径开关）。"""
         self._top.addWidget(widget)
 
     def set_value(self, main: str, unit: str = "", sub: str = ""):
+        self._value_main = str(main)
+        self._value_unit = str(unit or "")
         self.sub.setToolTip(sub)
-        size = 21 if self._compact else 27
-        self.value.setText(
-            f'<span style="font-family:\'{NUM}\'; font-size:{size}px;'
-            f' font-weight:700; color:{TEXT};">{main}</span>'
-            f'<span style="font-family:\'{FONT}\'; font-size:11px; color:{MUTED};">'
-            f'&nbsp;&nbsp;{unit}</span>'
-        )
         self.sub.setText(sub)
+        self._render_value(force=True)
+
+    def eventFilter(self, obj, event):
+        # 卡片宽度随窗口/布局变化后按实际可用宽度重算字号，避免在最小窗口宽下硬裁长文案
+        if obj is self.value and event.type() == QEvent.Resize:
+            self._render_value()
+        return super().eventFilter(obj, event)
+
+    def _value_html(self, size: int) -> str:
+        return (
+            f'<span style="font-family:\'{NUM}\'; font-size:{size}px;'
+            f' font-weight:700; color:{TEXT};">{self._value_main}</span>'
+            f'<span style="font-family:\'{FONT}\'; font-size:11px; color:{MUTED};">'
+            f'&nbsp;&nbsp;{self._value_unit}</span>'
+        )
+
+    def _rich_text_width(self, html: str) -> float:
+        # 与 QLabel 富文本排版同源：QLabel.sizeHint = QTextDocument 宽度 - 左右文档边距
+        doc = QTextDocument()
+        doc.setHtml(html)
+        doc.setTextWidth(-1)
+        return doc.size().width() - 2.0 * doc.documentMargin()
+
+    def _fitted_value_size(self) -> int:
+        base = 21 if self._compact else 27
+        avail = self.value.width() - 1
+        if avail <= 20 or not self._value_main:
+            return base
+        for size in range(base, 4, -1):
+            if self._rich_text_width(self._value_html(size)) <= avail:
+                return size
+        return 5
+
+    def _render_value(self, force: bool = False):
+        size = self._fitted_value_size()
+        if not force and size == self._value_size:
+            return
+        self._value_size = size
+        self.value.setText(self._value_html(size))
 
 
 class EfficiencyCard(QFrame):
@@ -4227,9 +4292,13 @@ class Window24h(QDialog):
         self._flat_total: dict = {}
         self._labels: list[str] = []
         self._tips: list[str] = []
-        self.metric_key = "cost"
+        # 24h 主图默认 Tokens（柱状），指标顺序由 WINDOW24_METRICS 固定
+        self.metric_key = "tokens"
         self.table_mode = "slots"
         self.cost_scope = self.job.get("cost_scope", "all")
+        # 打开时刻主界面选中的模型作为初始筛选；采集不再按模型裁剪，窗口内可切换任意模型查看同一份冻结快照
+        self.model_filter = str(self.job.get("model_filter") or "")
+        self._model_cache: dict[str, dict] = {}
         self.start_ms, self.end_ms, self.bucket_ms = core.window24_bounds_ms(anchor)
         self._opened_dt = datetime.now(core.CN_TZ)
         self.setObjectName("root")
@@ -4251,9 +4320,21 @@ class Window24h(QDialog):
         lay.setContentsMargins(18, 10, 18, 10)
         lay.setSpacing(10)
 
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(8)
         self.meta_label = ElidedLabel("", MUTED, 11, QFont.Normal)
         self.meta_label.setObjectName("hint")
-        lay.addWidget(self.meta_label)
+        meta_row.addWidget(self.meta_label, 1)
+        model_lab = QLabel("模型视图")
+        model_lab.setObjectName("hint")
+        meta_row.addWidget(model_lab)
+        self.model_box = ChevronCombo([MODEL_FILTER_ALL])
+        self.model_box.setFixedWidth(190)
+        self.model_box.setToolTip(
+            "在已冻结的窗口快照内按模型查阅：KPI / 主图 / 分时区间 / 任务明细联动，不重新采集")
+        self.model_box.currentTextChanged.connect(self._on_model_text)
+        meta_row.addWidget(self.model_box)
+        lay.addLayout(meta_row)
 
         krow = QHBoxLayout()
         krow.setSpacing(10)
@@ -4361,21 +4442,21 @@ class Window24h(QDialog):
         lay.setSpacing(6)
         head = QHBoxLayout()
         head.setSpacing(8)
-        self.chart_title = QLabel("消费金额（CNY）")
+        self.chart_title = QLabel(self._metric_meta()[0])
         self.chart_title.setObjectName("cardTitle")
         head.addWidget(self.chart_title)
-        self.chart_total = QLabel("¥0.00")
+        self.chart_total = QLabel(self._metric_meta()[1](0))
         self.chart_total.setStyleSheet(
             f"color:{TEXT}; font-family:'{NUM}'; font-size:17px; font-weight:700;")
         head.addWidget(self.chart_total)
         self.chart_meta = ElidedLabel("", MUTED, 11, QFont.Normal)
         self.chart_meta.setObjectName("cardMeta")
         head.addWidget(self.chart_meta, 1)
-        self.metric_seg = Segmented(METRICS, self.metric_key)
+        self.metric_seg = Segmented(WINDOW24_METRICS, self.metric_key)
         self.metric_seg.changed.connect(self._on_metric)
         head.addWidget(self.metric_seg)
         lay.addLayout(head)
-        self.chart = TimeSeriesChart(ORANGE, "bar")
+        self.chart = TimeSeriesChart(METRIC_STYLE[self.metric_key][0], "bar")
         self.chart.setMinimumHeight(120)
         self.chart.set_data([], empty="正在统计近 24 小时…")
         lay.addWidget(self.chart, 1)
@@ -4433,7 +4514,95 @@ class Window24h(QDialog):
         self.status.setText(
             f"统计完成 · 窗口内 {snap.usage_records:,} 条记录 · 耗时 {snap.elapsed:.2f}s · "
             "主界面后续刷新不会改动本窗口")
+        self._sync_model_options()
+        # 先按最终可用宽度激活布局，KpiCard 字号一次算准；避免随后补发 Resize 改动冻结窗口的渲染 HTML
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
         self._render_all()
+
+    def _sync_model_options(self):
+        """按冻结快照建立窗口内模型下拉：只列窗口内有记录的模型，保留打开时的初始选中。"""
+        models = []
+        by_model = getattr(self.snap, "model_hourly_by_day", None)
+        if not isinstance(by_model, dict):
+            by_model = {}
+        for m, days in by_model.items():
+            req = tok = 0
+            if isinstance(days, dict):
+                for slots in days.values():
+                    if not isinstance(slots, dict):
+                        continue
+                    for bucket in slots.values():
+                        if not isinstance(bucket, dict):
+                            continue
+                        try:
+                            req += int(bucket.get("all_requests") or 0)
+                            tok += int(bucket.get("all_tokens") or 0)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+            if req > 0:
+                models.append((m, req, tok))
+        models.sort(key=lambda x: (-x[1], x[0]))
+        labels = [MODEL_FILTER_ALL] + [m for m, _, _ in models]
+        initial = self.model_filter
+        if initial and initial not in labels:
+            # 主界面选中模型在 24h 窗口内没有记录：仍保留该选项以正确展示「无数据」空态
+            labels.append(initial)
+        self.model_box.blockSignals(True)
+        self.model_box.clear()
+        self.model_box.addItems(labels)
+        for i, (m, req, tok) in enumerate(models, 1):
+            self.model_box.setItemData(
+                i, f"{m}\n近 24 小时 {req:,} 次请求 · {fmt_tokens(tok)} tokens（冻结快照）",
+                Qt.ToolTipRole)
+        if self.model_filter not in labels:
+            self.model_filter = ""
+        self.model_box.setCurrentText(self.model_filter or MODEL_FILTER_ALL)
+        self.model_box.blockSignals(False)
+
+    def _on_model_text(self, text: str):
+        mf = "" if text == MODEL_FILTER_ALL else text
+        if mf == self.model_filter:
+            return
+        self.model_filter = mf
+        if self.snap is not None:
+            self._render_all()
+
+    def _model_flat(self, mf: str) -> dict:
+        """单模型槽位映射（跨午夜合并）：raw 保留计费/未定价计数，view 为模型视图显示桶。"""
+        cached = self._model_cache.get(mf)
+        if cached is None:
+            days = ((getattr(self.snap, "model_hourly_by_day", None) or {}).get(mf) or {})
+            raw = window_flat_slots(days)
+            cached = {"raw": raw, "view": view_buckets(raw)}
+            self._model_cache[mf] = cached
+        return cached
+
+    def _active_flat(self) -> dict:
+        if self.model_filter:
+            return self._model_flat(self.model_filter)["view"]
+        return self._flat_total
+
+    def _selected_unpriced_count(self) -> int:
+        if not self.model_filter or self.snap is None:
+            return 0
+        mf = self.model_filter
+        total = 0
+        for row in (self.snap.rows or []):
+            total += int((row.get("unpriced_canon") or {}).get(mf, 0) or 0)
+        if total:
+            return total
+        for row in (self.snap.rows or []):
+            for raw, n in (row.get("unpriced") or {}).items():
+                if raw == mf or core.canonical_model(raw) == mf:
+                    total += int(n or 0)
+        return total
+
+    def _has_unpriced(self) -> bool:
+        if self.model_filter:
+            return self._selected_unpriced_count() > 0
+        return bool(self._unpriced_models())
 
     def _on_failed(self, message: str):
         if self._closing:
@@ -4481,7 +4650,7 @@ class Window24h(QDialog):
         return float(usage["total"])
 
     def _agg(self) -> dict:
-        return sum_buckets(self._flat_total, list(range(self._n)))
+        return sum_buckets(self._active_flat(), list(range(self._n)))
 
     def _unpriced_models(self) -> set:
         names = set()
@@ -4501,14 +4670,15 @@ class Window24h(QDialog):
         minutes = max(1, self.bucket_ms // 60000)
         parts = [f"{minutes} 分钟/格", f"{self._n} 个区间", "近 24 小时"]
         parts.append(f"账号 {self.job.get('account_label') or ACCOUNT_ALL_TEXT}")
-        mf = self.job.get("model_filter") or ""
+        mf = self.model_filter
         parts.append(f"模型 {mf}" if mf else "全部模型")
         parts.append(f"金额口径 {SCOPE_LABELS.get(self.cost_scope, '全部调用')}")
         parts.append("计价 未定价按 Flash 估算" if self.job.get("estimate") else "计价 按模型动态计价")
         parts.append(f"峰谷 {self.job.get('peak_label') or '按时间自动'}")
         text = " · ".join(parts)
         self.meta_label.setText(text)
-        self.meta_label.setToolTip(text + "\n以上条件与数据均在打开窗口时固定，不随后续主界面操作变化")
+        self.meta_label.setToolTip(
+            text + "\n窗口数据、账号与计价条件在打开时固定；切换模型 / 金额口径只改变本窗口展示，不重新采集")
 
     def _render_kpis(self):
         agg = self._agg()
@@ -4516,7 +4686,7 @@ class Window24h(QDialog):
         scope = self.cost_scope
         field = COST_FIELDS[scope]
         shown_cost = float(agg.get(field, 0.0) or 0.0)
-        unpriced = bool(self._unpriced_models())
+        unpriced = self._has_unpriced()
         minutes = max(1, self.bucket_ms // 60000)
         self.k_cost.set_value(
             fmt_money(shown_cost), "CNY",
@@ -4555,8 +4725,9 @@ class Window24h(QDialog):
         credit_field = {"api": "api_no_credit", "wb": "wb_no_credit"}.get(
             self.cost_scope, "no_credit")
         pts = []
+        flat = self._active_flat()
         for i in range(self._n):
-            b = self._flat_total.get(i) or {}
+            b = flat.get(i) or {}
             tip = self._tips[i]
             if self.metric_key == "credits":
                 nc = int(b.get(credit_field) or 0)
@@ -4620,10 +4791,13 @@ class Window24h(QDialog):
         scope = self.cost_scope
         field = COST_FIELDS[scope]
         minutes = max(1, self.bucket_ms // 60000)
-        unpriced_counts = window_unpriced_slot_counts(snap, scope)
+        model_mode = bool(self.model_filter)
+        raw_flat = self._model_flat(self.model_filter)["raw"] if model_mode else {}
+        unpriced_counts = {} if model_mode else window_unpriced_slot_counts(snap, scope)
+        flat_view = self._active_flat()
         rows = []
         for idx in range(self._n - 1, -1, -1):
-            v = self._flat_total.get(idx) or {}
+            v = flat_view.get(idx) or {}
             uv = scoped_usage(v, scope)
             if uv["requests"] > 0 or (
                     scope == "all"
@@ -4641,8 +4815,15 @@ class Window24h(QDialog):
                 credit = f"{uv['credit']:,.1f}" + ("*" if uv["no_credit_records"] else "")
             else:
                 credit = "—"
-            unpriced_requests = unpriced_counts.get(idx, 0)
-            local_n = local_requests(v) if scope == "all" else 0
+            if model_mode:
+                # 模型桶的 requests 是已计价条数，all_requests 含未定价；差值即未定价调用数
+                raw = raw_flat.get(idx) or {}
+                unpriced_requests = max(
+                    0, int(raw.get("all_requests", 0) or 0) - int(raw.get("requests", 0) or 0))
+                local_n = local_requests(raw) if scope == "all" else 0
+            else:
+                unpriced_requests = unpriced_counts.get(idx, 0)
+                local_n = local_requests(v) if scope == "all" else 0
             unpriced_only = (unpriced_requests > 0
                              and uv["requests"] - local_n <= unpriced_requests)
             price_text = ("未定价" if unpriced_only
@@ -4666,7 +4847,7 @@ class Window24h(QDialog):
     def _task_rows(self) -> list[dict]:
         snap = self.snap
         scope = self.cost_scope
-        mf = self.job.get("model_filter") or ""
+        mf = self.model_filter
         slots = self._slot_pairs
         keys = list(range(self._n))
         out = []
@@ -6229,7 +6410,8 @@ class MainWindow(QWidget):
     # ---------- 近 24 小时分时子窗口（独立冻结，不影响主界面与其它窗口）
     def _window24_job(self) -> dict:
         a = copy.copy(self.ctx.args)
-        a.model_filter = self.model_filter
+        # 采集全模型：窗口内切换模型查阅同一份冻结快照；初始选中仍沿用主界面当前模型
+        a.model_filter = ""
         a.peak = {"按时间自动": "auto", "全部按高峰": "all",
                   "全部按闲时": "off"}.get(self.peak.currentText(), "auto")
         a.all_models = self.scope.currentText() == "未定价模型按 Flash 估算"
@@ -8627,22 +8809,71 @@ def _pct(part: float, total: float) -> float:
     return (100.0 * float(part) / float(total)) if total else 0.0
 
 
+def _usage_clip_interval_pairs(raw) -> list[tuple[int, int]]:
+    """容错解析快照中的会话区间序列：仅接受 [int, int] 且 0 <= start <= end。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[tuple[int, int]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        a, b = item
+        if isinstance(a, bool) or isinstance(b, bool):
+            continue
+        if not isinstance(a, int) or not isinstance(b, int):
+            continue
+        if a < 0 or b < a:
+            continue
+        out.append((a, b))
+    return out
+
+
 def build_usage_report(snap, keys) -> dict:
     """按给定日期集合从快照计算使用报告统计（纯函数，返回结果不与后续快照变化联动）。
 
     口径：
       - 每日请求/Token 取 day_bounds（全部记录，含未定价与本地部署），缺失时退回 daily_total；
       - 积分取 daily_total.credit（全部记录的平台实际扣减）；费用取平台折算 cost_wb / 自付 cost_api；
-      - 单日使用跨度 = 当日最早与最晚用量记录时间差（小时）；单日最低积分只统计有积分记录的活跃日。
+      - 单日使用跨度 = 当日最早与最晚用量记录时间差（小时）；单日最低积分只统计有积分记录的活跃日；
+      - 使用总时长 = 快照内所有会话（含子 agent，事件归属父 sid）的活跃区间按所选日期（北京时间自然日）
+        裁剪后取全局墙钟并集：会话区间 = 活动事件（相邻间隔 <= USAGE_IDLE_GAP_SECONDS 连续）与
+        工具调用 [call_ts, result_ts] 整段区间的并集；先合计裁剪后总秒数再四舍五入到分钟；
+        缺 usage_intervals_by_session 的旧快照或所选区间无交集时为 None（不伪造 0）。
+      - usage_time.event_count = 所选日期内各会话文件去重后的活动事件时间戳数（同文件同毫秒去重）；
+        usage_time.tool_spans = 所选日期内配对成功的工具调用区间数（按 call 开始日归属）。
     """
     key_list = [str(k) for k in (keys or [])]
-    bounds = getattr(snap, "day_bounds", None) or {}
-    daily_all = getattr(snap, "daily_total", None) or {}
-    hourly_all = getattr(snap, "hourly_total_by_day", None) or {}
+    bounds = getattr(snap, "day_bounds", None)
+    if not isinstance(bounds, dict):
+        bounds = {}
+    daily_all = getattr(snap, "daily_total", None)
+    if not isinstance(daily_all, dict):
+        daily_all = {}
+    hourly_all = getattr(snap, "hourly_total_by_day", None)
+    if not isinstance(hourly_all, dict):
+        hourly_all = {}
+    idle_gap = getattr(core, "USAGE_IDLE_GAP_SECONDS", 300)
+    if (isinstance(idle_gap, bool) or not isinstance(idle_gap, (int, float))
+            or not math.isfinite(idle_gap) or idle_gap <= 0):
+        idle_gap = 300
+    idle_gap = int(idle_gap)
+    # 所选日期（北京时间自然日）的 [00:00, 次日 00:00) 毫秒边界；重复/非法 key 去重或跳过
+    day_ranges: list[tuple[int, int]] = []
+    for day_key in dict.fromkeys(key_list):
+        try:
+            dk = date.fromisoformat(day_key)
+        except (TypeError, ValueError):
+            continue
+        ds = int(datetime(dk.year, dk.month, dk.day, tzinfo=core.CN_TZ).timestamp() * 1000)
+        day_ranges.append((ds, ds + 86_400_000))
     days: list[dict] = []
     for day in key_list:
         b = bounds.get(day) or {}
         d = daily_all.get(day) or {}
+        if not isinstance(b, dict):
+            b = {}
+        if not isinstance(d, dict):
+            d = {}
         req = int(b.get("requests", d.get("requests", 0)) or 0)
         tok = int(b.get("tokens", d.get("total", 0)) or 0)
         cred = float(d.get("credit") or 0.0)
@@ -8661,6 +8892,74 @@ def build_usage_report(snap, keys) -> dict:
                      "hours": hrs, "first_ts": fts, "last_ts": lts,
                      "span_hours": span_h})
 
+    # 使用总时长：所有会话区间按所选日期裁剪 → 全局并集（并发会话/子 agent 只算一次墙钟时间）
+    clipped: list[tuple[int, int]] = []
+    intervals_by_session = getattr(snap, "usage_intervals_by_session", None)
+    if isinstance(intervals_by_session, dict) and day_ranges:
+        for raw in intervals_by_session.values():
+            for s, e in _usage_clip_interval_pairs(raw):
+                if s == e:
+                    # 零长度区间（孤立活动事件）只在其时间点落入所选日时保留，不影响秒数
+                    for ds, de in day_ranges:
+                        if ds <= s < de:
+                            clipped.append((s, s))
+                    continue
+                for ds, de in day_ranges:
+                    if e <= ds or s >= de:
+                        continue
+                    a = s if s > ds else ds
+                    b = e if e < de else de
+                    if b > a:
+                        clipped.append((a, b))
+    merged_usage: list[tuple[int, int]] = []
+    total_ms = 0
+    if clipped:
+        clipped.sort()
+        cur_s, cur_e = clipped[0]
+        for s, e in clipped[1:]:
+            if s <= cur_e:
+                if e > cur_e:
+                    cur_e = e
+            else:
+                merged_usage.append((cur_s, cur_e))
+                cur_s, cur_e = s, e
+        merged_usage.append((cur_s, cur_e))
+        total_ms = sum(e - s for s, e in merged_usage)
+
+    selected_days = set(key_list)
+
+    def _sum_usage_counts(attr: str) -> int:
+        mapping = getattr(snap, attr, None)
+        if not isinstance(mapping, dict):
+            return 0
+        total = 0
+        for per_day in mapping.values():
+            if not isinstance(per_day, dict):
+                continue
+            for day, value in per_day.items():
+                if day not in selected_days or isinstance(value, bool):
+                    continue
+                if isinstance(value, int) and value > 0:
+                    total += value
+                elif isinstance(value, float) and math.isfinite(value) and value > 0:
+                    total += int(value)
+        return total
+
+    usage_time = None
+    if merged_usage:
+        usage_seconds = int(total_ms // 1000)
+        usage_minutes = int((usage_seconds + 30) // 60)
+        usage_time = {
+            "seconds": usage_seconds,
+            "minutes": usage_minutes,
+            "hours": usage_minutes / 60.0,
+            "text": fmt_duration_minutes(usage_minutes),
+            "segments": len(merged_usage),
+            "event_count": _sum_usage_counts("usage_event_count_by_session_day"),
+            "tool_spans": _sum_usage_counts("usage_tool_span_count_by_session_day"),
+            "idle_gap_seconds": idle_gap,
+        }
+
     totals = {
         "days": len(key_list), "active_days": len(days),
         "requests": sum(d["requests"] for d in days),
@@ -8670,6 +8969,9 @@ def build_usage_report(snap, keys) -> dict:
         "cost_api": sum(d["cost_api"] for d in days),
         "tokens_local": sum(d["tokens_local"] for d in days),
     }
+    totals["usage_seconds"] = usage_time["seconds"] if usage_time else None
+    totals["usage_minutes"] = usage_time["minutes"] if usage_time else None
+    totals["usage_hours"] = usage_time["hours"] if usage_time else None
     n_act = totals["active_days"]
     totals["avg_cost_wb"] = (totals["cost_wb"] / n_act) if n_act else None
     totals["avg_credit"] = (totals["credit"] / n_act) if n_act else None
@@ -8817,6 +9119,7 @@ def build_usage_report(snap, keys) -> dict:
         "peak_tokens": peak_tokens, "peak_cost": peak_cost,
         "estimated_requests": estimated_requests,
         "longest_span": longest_span, "max_active_hours": max_active_hours,
+        "usage_time": usage_time,
         "earliest": earliest, "latest": latest, "streak": streak,
         "hourly": {"requests": h_req, "credits": h_cred, "cost_wb": h_cost,
                    "has_credit": has_credit_hours,
@@ -8846,6 +9149,9 @@ def report_headline(rep: dict) -> str:
     sp = rep.get("longest_span")
     if sp and sp.get("hours") is not None and sp["hours"] >= 0.05:
         parts.append(f"当日最长使用跨度 {sp['hours']:.1f} 小时")
+    ut = rep.get("usage_time")
+    if ut and ut.get("minutes", 0) > 0:
+        parts.append(f"累计使用总时长 {ut['text']}")
     return "；".join(parts) + "。"
 
 
@@ -8920,6 +9226,8 @@ class UsageReportWindow(QDialog):
 
         foot = QLabel("本报告按点击「生成使用报告」时的数据快照生成，不随看板实时刷新；"
                       "用量含全部模型（未定价/本地部署只统计用量），费用只含平台折算 cost_wb；"
+                      "使用总时长 = 会话活动事件与工具调用区间合并后的墙钟时长（工具执行按 call→result 整段计入；"
+                      "相邻活动间隔≤5 分钟连续计入，超过则断开；跨会话/子 agent 去重；按所选日期裁剪，四舍五入到分钟）；"
                       "单日使用跨度 = 当日最早与最晚用量记录时间差，最低积分只统计有积分记录的活跃日。")
         foot.setObjectName("hint")
         foot.setWordWrap(True)
@@ -9025,7 +9333,7 @@ class UsageReportWindow(QDialog):
             KpiCard("总 Tokens", SKY, compact=True),
             KpiCard("总积分", VIOLET, compact=True),
             KpiCard("平台折算金额", ORANGE, compact=True),
-            KpiCard("最长连续使用", ORANGE_2, compact=True),
+            KpiCard("使用总时长", ORANGE_2, compact=True),
         ]
         avg_req = tot.get("avg_requests") or 0.0
         avg_tok = tot.get("avg_tokens") or 0.0
@@ -9041,9 +9349,16 @@ class UsageReportWindow(QDialog):
                            f"日均 {avg_cr:,.1f} 积分（活跃日）")
         cards[4].set_value(fmt_money(tot.get("cost_wb", 0.0)), "CNY",
                            f"日均 {fmt_money(avg_cost)} · 自付 {fmt_money(tot.get('cost_api', 0.0))}")
-        streak = rep.get("streak") or {}
-        cards[5].set_value(f"{streak.get('days', 0)}", "天",
-                           f"{streak.get('start') or '—'} → {streak.get('end') or '—'}")
+        ut = rep.get("usage_time")
+        if ut:
+            cards[5].set_value(ut["text"], "",
+                               "工具执行整段计入 · 活动间隔≤5分钟合并 · 跨会话去重")
+            cards[5].sub.setToolTip(
+                "工具执行整段计入 · 活动间隔≤5分钟合并 · 跨会话去重\n"
+                f"{ut.get('segments', 0):,} 段活跃区间 · {ut.get('event_count', 0):,} 个活动事件 · "
+                f"{ut.get('tool_spans', 0):,} 条工具区间 · 四舍五入到分钟")
+        else:
+            cards[5].set_value("—", "", "缺少会话事件区间留档，无法统计使用总时长")
         for c in cards:
             row.addWidget(c, 1)
         self.kpi_cards = cards

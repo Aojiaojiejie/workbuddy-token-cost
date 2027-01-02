@@ -495,7 +495,10 @@ def test_price_window_aggregate_compare_and_custom_ranges(qapp, tmp_path):
         keys30 = gui_app.day_span(today - timedelta(days=29), today)
         assert pw._keys(snap) == keys30
         labels = pw.main_chart._labels
-        assert len(labels) == 30 and labels[0] == f"{keys30[0][5:7]}/{keys30[0][8:10]}"
+        multi_year = len({k[:4] for k in keys30}) > 1
+        exp0 = (f"{keys30[0][2:4]}/{keys30[0][5:7]}/{keys30[0][8:10]}"
+                if multi_year else f"{keys30[0][5:7]}/{keys30[0][8:10]}")
+        assert len(labels) == 30 and labels[0] == exp0
         agg_series = pw.main_chart._series
         assert len(agg_series) == 1 and agg_series[0]["name"] == "全部模型"
         for got, k in zip(agg_series[0]["values"], keys30):

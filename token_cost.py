@@ -48,10 +48,13 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "6.0.0"
+VERSION = "7.0.0"
 # 近 24 小时分时子窗口：窗口长度与区间桶宽（5 分钟 → 288 个时段，精确到具体分钟区间）
 WINDOW24_SPAN_MS = 24 * 3600 * 1000
 WINDOW24_BUCKET_MS = 5 * 60 * 1000
+# 使用报告「使用总时长」：会话活动事件相邻间隔 <= 该秒数视为连续，超过则断开；
+# 工具执行 call→result 无论多长整段计入，跨会话/子 agent 取墙钟并集
+USAGE_IDLE_GAP_SECONDS = 300
 PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
 CN_TZ = timezone(timedelta(hours=8))
 # 腾讯混元页面解压后约 4.8 MB；上限挡住异常超大响应，同时容纳该页
@@ -1118,6 +1121,15 @@ class Snapshot:
     # 每日活动边界：日期 -> {first_ts, last_ts, requests, tokens}（全部记录，含未定价/本地），
     # 供「使用报告」计算单日使用跨度、最早/最晚请求、连续使用天数等时间维度统计
     day_bounds: dict = field(default_factory=dict)
+    # 使用时长：sid -> 合并后的活跃区间元组 ((start_ms, end_ms), ...)，含该会话主文件与
+    # 子 agent 文件的活动事件（<=USAGE_IDLE_GAP_SECONDS 桥接）与工具 call→result 区间并集；
+    # 供「使用报告」按所选日期裁剪并做全局墙钟并集
+    usage_intervals_by_session: dict = field(default_factory=dict)
+    # 使用时长辅助统计（按账号投影过滤）：sid -> 北京日期 -> 活动事件数 / 工具区间数（按 call 开始日归属）
+    usage_event_count_by_session_day: dict = field(default_factory=dict)
+    usage_tool_span_count_by_session_day: dict = field(default_factory=dict)
+    # 事件区间会话的账号归属（含无 token 用量记录但产生事件/工具区间的会话），供账号投影过滤
+    usage_account_by_session: dict = field(default_factory=dict)
     # 账号视图：rows 带 account（sessions.user_id，空串=未归属），下面各项按账号投影后重建
     account: str = ""
     day_bounds_by_session: dict = field(default_factory=dict)
@@ -1258,12 +1270,40 @@ def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
     sids = {r["sid"] for r in rows}
 
     def only_sids(mapping):
-        return {sid: _clone_tree(v) for sid, v in (mapping or {}).items() if sid in sids}
+        if not isinstance(mapping, dict):
+            return {}
+        return {sid: _clone_tree(v) for sid, v in mapping.items() if sid in sids}
 
     daily_by_session = only_sids(snap.daily_by_session)
     all_daily_by_session = only_sids(snap.all_daily_by_session)
     hourly_by_session_day = only_sids(snap.hourly_by_session_day)
     all_hourly_by_session_day = only_sids(snap.all_hourly_by_session_day)
+    usage_intervals_by_session = only_sids(
+        getattr(snap, "usage_intervals_by_session", None))
+    usage_event_count_by_session_day = only_sids(
+        getattr(snap, "usage_event_count_by_session_day", None))
+    usage_tool_span_count_by_session_day = only_sids(
+        getattr(snap, "usage_tool_span_count_by_session_day", None))
+    # 使用时长还包含无 token 用量记录但产生事件/工具区间的会话：按账号归属一并保留
+    usage_acct = getattr(snap, "usage_account_by_session", None)
+    if not isinstance(usage_acct, dict):
+        usage_acct = {}
+    usage_sids = set(sids) | {
+        sid for sid, acct in usage_acct.items() if str(acct or "") == target}
+    if usage_sids - sids:
+        def _only_usage(mapping):
+            if not isinstance(mapping, dict):
+                return {}
+            return {sid: _clone_tree(v) for sid, v in mapping.items()
+                    if sid in usage_sids}
+        usage_intervals_by_session = _only_usage(
+            getattr(snap, "usage_intervals_by_session", None))
+        usage_event_count_by_session_day = _only_usage(
+            getattr(snap, "usage_event_count_by_session_day", None))
+        usage_tool_span_count_by_session_day = _only_usage(
+            getattr(snap, "usage_tool_span_count_by_session_day", None))
+    usage_account_by_session = {
+        sid: _clone_tree(acct) for sid, acct in usage_acct.items() if sid in usage_sids}
     sub_daily = only_sids(snap.sub_daily)
     sub_hourly = only_sids(snap.sub_hourly)
     subagents = only_sids(snap.subagents)
@@ -1355,9 +1395,13 @@ def project_account_snapshot(snap: "Snapshot", account: str) -> "Snapshot":
         model_hourly_by_day=model_hourly_by_day,
         model_hourly_by_session_day=model_hourly_by_session_day,
         sub_model_daily=sub_model_daily, sub_model_hourly=sub_model_hourly, day_bounds=day_bounds,
+        usage_intervals_by_session=usage_intervals_by_session,
         account=account,
         day_bounds_by_session={sid: _clone_tree(bounds_by_sid[sid])
                                for sid in sids if sid in bounds_by_sid},
+        usage_event_count_by_session_day=usage_event_count_by_session_day,
+        usage_tool_span_count_by_session_day=usage_tool_span_count_by_session_day,
+        usage_account_by_session=usage_account_by_session,
         files_by_account={target: files},
         sub_files_by_account={target: sub_files},
         read_errors_by_account={target: read_errors},
@@ -1560,14 +1604,90 @@ class FileScan:
     子 agent 的 transcript 让数据量翻倍，每 3 秒全量重解析会把界面拖死；
     这里按 (mtime_ns, size) 做文件级缓存，只重读有变化的文件，
     再在内存里做计费聚合（几千条记录，毫秒级）。
+
+    使用总时长事件与工具区间随同一次读行收集：activity_times 为本文件带有效时间戳的
+    活动事件毫秒时间戳（去重排序），tool_spans 为同文件内按 callId 配对的
+    (function_call_ts, function_call_result_ts) 元组（按开始时间排序）。
     """
     sig: tuple
     records: list
     title: str
     label: str
+    activity_times: tuple = ()
+    tool_spans: tuple = ()
+
+
+# 使用总时长：不计入活动事件的元数据记录类型（其余带有效时间戳的记录都算活动事件）
+_USAGE_METADATA_TYPES = frozenset(("session-meta", "file-history-snapshot", "ai-title"))
+
+
+def _merge_usage_intervals(activity_times, tool_spans) -> tuple:
+    """同一会话（主文件 + 子 agent 文件）的活动事件与工具区间合并为活跃区间元组。
+
+    口径：活动事件时间点排序后，相邻间隔 <= USAGE_IDLE_GAP_SECONDS 连成 [首事件, 末事件]；
+    再与工具 [call_ts, result_ts] 区间一起取并集（重叠或相邻即合并）。
+    """
+    times = sorted(set(activity_times)) if activity_times else []
+    gap_ms = USAGE_IDLE_GAP_SECONDS * 1000
+    spans: list[tuple[int, int]] = []
+    if times:
+        start = prev = times[0]
+        for t in times[1:]:
+            if t - prev <= gap_ms:
+                prev = t
+            else:
+                spans.append((start, prev))
+                start = prev = t
+        spans.append((start, prev))
+    for s, e in tool_spans or ():
+        spans.append((s, e))
+    if not spans:
+        return ()
+    spans.sort(key=lambda x: (x[0], x[1]))
+    merged: list[tuple[int, int]] = []
+    cur_s, cur_e = spans[0]
+    for s, e in spans[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            merged.append((cur_s, cur_e))
+            cur_s, cur_e = s, e
+    merged.append((cur_s, cur_e))
+    return tuple(merged)
+
+
+def _usage_day_counts(activity_times, tool_spans) -> tuple[dict, dict]:
+    """按北京时间自然日统计活动事件数与工具区间数（工具区间按 call 开始日归属）。
+
+    北京时间固定 UTC+8 无夏令时，用整数日序号换算日期，避免逐条 fromtimestamp 开销。
+    """
+    ev: dict[str, int] = {}
+    sp: dict[str, int] = {}
+    day_ms = 86_400_000
+    offset = 8 * 3_600_000
+    day_labels: dict[int, str] = {}
+
+    def day_of(ts: int) -> str:
+        idx = (ts + offset) // day_ms
+        label = day_labels.get(idx)
+        if label is None:
+            label = (date(1970, 1, 1) + timedelta(days=idx)).isoformat()
+            day_labels[idx] = label
+        return label
+
+    for ts in activity_times or ():
+        key = day_of(ts)
+        ev[key] = ev.get(key, 0) + 1
+    for s, _e in tool_spans or ():
+        key = day_of(s)
+        sp[key] = sp.get(key, 0) + 1
+    return ev, sp
 
 
 _FILE_CACHE: dict[str, FileScan] = {}
+# 同一会话（主文件 + 子 agent 文件）的事件合并结果缓存：未变化文件的会话零重算
+_USAGE_MERGE_CACHE: dict[str, tuple] = {}
 # 扫描线程与 GUI 导出线程会并发调用 collect()，缓存字典的读写与清理必须串行
 _FILE_CACHE_LOCK = threading.RLock()
 
@@ -1590,6 +1710,9 @@ def read_file_cached(path: Path, capture_label: bool = False) -> FileScan:
     records: list[tuple] = []
     title = ""
     label = ""
+    activity: list[int] = []
+    pending_calls: dict[str, int] = {}
+    tool_spans: list[tuple[int, int]] = []
     try:
         fh = path.open(encoding="utf-8", errors="replace")
     except OSError:
@@ -1607,22 +1730,39 @@ def read_file_cached(path: Path, capture_label: bool = False) -> FileScan:
                 continue
             if capture_label and not label and d.get("role") == "user":
                 label = _sanitize_text(subagent_label(d))
-            if not title and d.get("type") == "ai-title":
+            rec_type = d.get("type")
+            if not title and rec_type == "ai-title":
                 t = d.get("content") or d.get("title") or ""
                 if isinstance(t, str) and t.strip():
                     title = _sanitize_text(t.strip())
+            # 使用总时长：同一遍读行同时收集活动事件与工具执行区间（不增加额外磁盘扫描）
+            ts = valid_timestamp_ms(d.get("timestamp"))
+            if ts is not None and rec_type not in _USAGE_METADATA_TYPES:
+                activity.append(ts)
+                if rec_type == "function_call":
+                    cid = d.get("callId")
+                    if isinstance(cid, str) and cid:
+                        pending_calls.setdefault(cid, ts)
+                elif rec_type == "function_call_result":
+                    cid = d.get("callId")
+                    if isinstance(cid, str) and cid:
+                        call_ts = pending_calls.pop(cid, None)
+                        if call_ts is not None and ts >= call_ts:
+                            tool_spans.append((call_ts, ts))
             try:
                 rec = parse_record(d)
             except Exception:
                 rec = None
             if rec is None:
                 continue
-            ts = valid_timestamp_ms(d.get("timestamp"))
             records.append((rec["model"] or "unknown", rec["prompt"], rec["hit"],
-                            rec["miss"], rec["output"], ts,
+                            rec["miss"], rec["output"],
+                            valid_timestamp_ms(d.get("timestamp")),
                             rec["message_id"], rec["credit"],
                             rec["request_model_id"], rec["cache_write"]))
-    fs = FileScan(sig, records, title, label)
+    fs = FileScan(sig, records, title, label,
+                  tuple(sorted(set(activity))),
+                  tuple(sorted(tool_spans)))
     with _FILE_CACHE_LOCK:
         _FILE_CACHE[key] = fs
     return fs
@@ -1678,6 +1818,10 @@ def collect(ctx: Context) -> Snapshot:
     sub_model_hourly: dict[str, dict[str, dict[str, dict]]] = {}
     day_bounds: dict[str, dict] = {}
     day_bounds_by_session: dict[str, dict[str, dict]] = {}
+    usage_intervals_by_session: dict[str, tuple] = {}
+    usage_event_count_by_session_day: dict[str, dict[str, int]] = {}
+    usage_tool_span_count_by_session_day: dict[str, dict[str, int]] = {}
+    usage_account_by_session: dict[str, str] = {}
     today = datetime.now(CN_TZ).date().isoformat()
     scanned: set[str] = set()
     # 一次 collect 内绑定同一份价表/端点，避免扫描中途 GUI 换价表造成半旧半新
@@ -2157,6 +2301,10 @@ def collect(ctx: Context) -> Snapshot:
         st["account"] = str(db_meta.get("account") or "")
         seen: set[str] = set()
         apply(fs.records, [st], sid, seen)
+        # 使用总时长：主文件事件/工具区间 + 各子 agent 文件事件/工具区间归属同一父会话 sid
+        usage_activity = list(fs.activity_times)
+        usage_spans = list(fs.tool_spans)
+        usage_sig: list = [fs.sig]
 
         # 该会话自己拉起的子 agent（团队成员）
         subs = []
@@ -2168,6 +2316,9 @@ def collect(ctx: Context) -> Snapshot:
                     st["account"], 0) + 1
                 continue
             scanned.add(_file_cache_key(sp, True))
+            usage_activity.extend(sf.activity_times)
+            usage_spans.extend(sf.tool_spans)
+            usage_sig.append((sp.stem, sf.sig))
             sub = new_stat(sp.stem)
             sub["title"] = sf.label or sf.title or sp.stem.replace("agent-", "")[:8]
             sub_days: dict[str, dict] = {}
@@ -2203,11 +2354,29 @@ def collect(ctx: Context) -> Snapshot:
             continue
         if st["all_requests"]:
             stats[sid] = st
+        if usage_activity or usage_spans:
+            sig_key = tuple(usage_sig)
+            with _FILE_CACHE_LOCK:
+                cached_usage = _USAGE_MERGE_CACHE.get(sid)
+            if cached_usage is not None and cached_usage[0] == sig_key:
+                intervals, ev_days, sp_days = cached_usage[1], cached_usage[2], cached_usage[3]
+            else:
+                intervals = _merge_usage_intervals(usage_activity, usage_spans)
+                ev_days, sp_days = _usage_day_counts(usage_activity, usage_spans)
+                with _FILE_CACHE_LOCK:
+                    _USAGE_MERGE_CACHE[sid] = (sig_key, intervals, ev_days, sp_days)
+            if intervals:
+                usage_intervals_by_session[sid] = intervals
+                usage_event_count_by_session_day[sid] = ev_days
+                usage_tool_span_count_by_session_day[sid] = sp_days
+                usage_account_by_session[sid] = st["account"]
 
     # 只保留本轮实际扫描到的文件，避免缓存无限增长
     with _FILE_CACHE_LOCK:
         for k in [k for k in _FILE_CACHE if k not in scanned]:
             _FILE_CACHE.pop(k, None)
+        for k in [k for k in _USAGE_MERGE_CACHE if k not in usage_intervals_by_session]:
+            _USAGE_MERGE_CACHE.pop(k, None)
 
     rows = sorted(stats.values(), key=lambda s: s["cost"], reverse=True)
     total = new_stat("TOTAL")
@@ -2238,6 +2407,10 @@ def collect(ctx: Context) -> Snapshot:
         sub_model_hourly=sub_model_hourly,
         day_bounds=day_bounds,
         day_bounds_by_session=day_bounds_by_session,
+        usage_intervals_by_session=usage_intervals_by_session,
+        usage_event_count_by_session_day=usage_event_count_by_session_day,
+        usage_tool_span_count_by_session_day=usage_tool_span_count_by_session_day,
+        usage_account_by_session=usage_account_by_session,
         files_by_account=files_by_account,
         sub_files_by_account=sub_files_by_account,
         read_errors_by_account=read_errors_by_account,
