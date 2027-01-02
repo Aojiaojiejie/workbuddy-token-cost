@@ -4610,10 +4610,23 @@ class Window24h(QDialog):
             f"统计完成 · 窗口内 {snap.usage_records:,} 条记录 · 耗时 {snap.elapsed:.2f}s · "
             "主界面后续刷新不会改动本窗口")
         self._sync_model_options()
-        # 先按最终可用宽度激活布局，KpiCard 字号一次算准；避免随后补发 Resize 改动冻结窗口的渲染 HTML
-        lay = self.layout()
-        if lay is not None:
-            lay.activate()
+        # 先完成样式 polish 再递归激活窗口及嵌套布局，按最终可用宽度落定 KpiCard 字号；
+        # 否则内部卡片沿用 polish 前的旧几何，随后补发 Resize 会改动冻结窗口的渲染 HTML
+        self.ensurePolished()
+
+        def _activate_layouts(widget):
+            wl = widget.layout()
+            if wl is not None:
+                wl.activate()
+            for child in widget.children():
+                if isinstance(child, QWidget):
+                    _activate_layouts(child)
+        _activate_layouts(self)
+        self._render_all()
+        # 首次渲染后说明/数值尺寸变化会触发卡片重新分配宽度：再落定一次布局并重渲染，
+        # 保证冻结窗口首帧就是最终字号，后续不再因补发 Resize 改动 HTML
+        self.ensurePolished()
+        _activate_layouts(self)
         self._render_all()
 
     def _sync_model_options(self):
